@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from . import (
     collection, comments,
     APP_NAME, APP_VERSION, avatar, bilibili, core, core_update, greetings, icons, pan, proc_job, runtime_update,
-    logsafe, task_store, theme, ui,
+    logsafe, sysopen, task_store, theme, ui,
 )
 from .bili_dialog import BiliLoginDialog
 from .config import DATA, ROOT, Settings, ffmpeg_dir
@@ -101,10 +101,7 @@ greeting = greetings.greeting       # 首页问候语：按时间、星期、节
 
 
 def reveal_in_explorer(path):
-    if path and os.path.exists(path):
-        subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
-    elif path and os.path.isdir(os.path.dirname(path)):
-        os.startfile(os.path.dirname(path))
+    sysopen.reveal(path)
 
 
 def app_icon_path():
@@ -489,7 +486,7 @@ class HistoryRow(QWidget):
         oh.setContentsMargins(0, 0, 0, 0)
         oh.setSpacing(2)
         for icon, tip, slot, ok in (
-                ('play_circle', '打开', lambda: os.startfile(h['filepath']), exists),
+                ('play_circle', '打开', lambda: sysopen.open_path(h['filepath']), exists),
                 ('folder', '打开所在文件夹', lambda: reveal_in_explorer(h['filepath']), exists),
                 ('refresh', '重新解析', lambda: win._reparse_url(h['url']), True),
                 ('trash', '删除这条记录（不删文件）', lambda: win._delete_history(h['id']), True),
@@ -517,7 +514,7 @@ class HistoryRow(QWidget):
 
     def mouseDoubleClickEvent(self, e):
         if self.exists:
-            os.startfile(self.h['filepath'])
+            sysopen.open_path(self.h['filepath'])
 
     def paintEvent(self, e):
         if self.underMouse():
@@ -838,9 +835,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         QTimer.singleShot(700, self._resume_retry)
         QTimer.singleShot(1500, self._secure_cookies)
         if not ffmpeg_dir():
-            QTimer.singleShot(300, lambda: ui.alert(
-                self, '没有找到 ffmpeg', '程序目录下的 ffmpeg 文件夹不见了：YouTube、B站 等需要合并音视频的高清格式将无法下载。\n'
-                                       '重新安装软件可以恢复。'))
+            hint = ('程序目录下的 ffmpeg 文件夹不见了：YouTube、B站 等需要合并音视频的高清格式将无法下载。\n'
+                    '重新安装软件可以恢复。' if os.name == 'nt' else
+                    '系统里找不到 ffmpeg：YouTube、B站 等需要合并音视频的高清格式将无法下载。\n'
+                    '先装一个 ffmpeg（Ubuntu / Debian：sudo apt install ffmpeg），再重新打开软件。')
+            QTimer.singleShot(300, lambda: ui.alert(self, '没有找到 ffmpeg', hint))
 
     # ------------------------------------------------------------ 界面
     def _build_ui(self):
@@ -1254,7 +1253,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _open_recent(self, h):
         if h['filepath'] and os.path.exists(h['filepath']):
-            os.startfile(h['filepath'])
+            sysopen.open_path(h['filepath'])
         else:
             self.notify('文件已被移动或删除，可以右键「重新解析」再下载一次', 'error')
 
@@ -1263,7 +1262,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         m = ui.popup_menu(self)
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
         exists = bool(h['filepath']) and os.path.exists(h['filepath'])
-        a = m.addAction(ic('play_circle'), '打开', lambda: os.startfile(h['filepath']))
+        a = m.addAction(ic('play_circle'), '打开', lambda: sysopen.open_path(h['filepath']))
         a.setEnabled(exists)
         a = m.addAction(ic('folder'), '打开所在文件夹', lambda: reveal_in_explorer(h['filepath']))
         a.setEnabled(exists)
@@ -2732,7 +2731,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                             f'{when} 下载的：{os.path.basename(done_before[0]["filepath"])}',
                             (('取消', None, ''), ('重新下载', 'again', ''), ('打开已有文件', 'open', 'primary')), width=520)
             if choice == 'open':
-                os.startfile(done_before[0]['filepath'])
+                sysopen.open_path(done_before[0]['filepath'])
                 return False
             if choice != 'again':
                 return False
@@ -2905,7 +2904,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         # 有弹幕版时优先打开弹幕版（弹幕流畅，任何播放器都能看）
         path = task.burned_path if task.burned_path and os.path.exists(task.burned_path) else task.filepath
         if path and os.path.exists(path):
-            os.startfile(path)
+            sysopen.open_path(path)
         else:
             self.notify('文件不存在（可能已被移动或删除）', 'error')
 
@@ -3257,6 +3256,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self.hotkey.unregister()
             return
         if not self.hotkey.register(seq):
+            if sys.platform != 'win32':
+                # 全局快捷键走的是 Windows 的 RegisterHotKey，Linux / macOS 上没有；
+                # 别每次启动都弹一次「注册失败」，看起来像坏了
+                self._append_log('info', f'全局快捷键 {seq} 只在 Windows 上生效，这里跳过')
+                return
             msg = f'全局快捷键 {seq} 注册失败（可能被其它程序占用），可在设置里换一个'
             self._append_log('warning', msg)
             if not silent:
@@ -3548,7 +3552,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if task.status in (core.DONE, core.EXISTS):
             m.addAction(ic('play_circle'), '打开文件', lambda: self._open_file(task))
             if task.burned_path and os.path.exists(task.burned_path) and task.filepath and task.filepath != task.burned_path:
-                m.addAction(ic('film'), '打开原视频（不带弹幕）', lambda: os.startfile(task.filepath))
+                m.addAction(ic('film'), '打开原视频（不带弹幕）', lambda: sysopen.open_path(task.filepath))
         m.addAction(ic('folder'), '打开所在文件夹',
                     lambda: reveal_in_explorer(task.filepath or task._expected_name or task.out_dir))
         if task.status in (core.FAILED, core.CANCELED, core.PAUSED):
@@ -3586,7 +3590,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
     def _open_dir(self):
         d = self.settings.download_dir
         os.makedirs(d, exist_ok=True)
-        os.startfile(d)
+        sysopen.open_path(d)
 
     def _open_settings(self, page=None):
         if self.settings_panel is None:
@@ -3949,6 +3953,9 @@ def _setup_logging():
 def setup_app(argv):
     app = QApplication(argv)
     app.setApplicationName(APP_NAME)
+    if sys.platform != 'win32':
+        # 和 安装应用图标.sh 装的那份 .desktop 对上：dock / 任务栏里显示我们的图标和名字（Wayland 靠这个认）
+        app.setDesktopFileName('link-downloader')
     # Fusion 外面再包一层：日志、列表、下拉框这些原生滚动条也画成 Claude 款（和自绘滚动区的一样）
     app._fluent_style = ui.FluentStyle('Fusion')
     app.setStyle(app._fluent_style)

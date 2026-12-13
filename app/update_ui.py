@@ -94,7 +94,8 @@ def run_installer(path):
             subprocess.Popen([path, '/SILENT', '/NORESTART'], close_fds=True,
                              creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
         except OSError:
-            os.startfile(path, 'open', '/SILENT /NORESTART')
+            if os.name == 'nt':
+                os.startfile(path, 'open', '/SILENT /NORESTART')
 
 
 class UpdateHint(ui._HoverButton):

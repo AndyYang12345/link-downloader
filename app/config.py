@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 from dataclasses import asdict, dataclass, field, fields
 
@@ -14,14 +15,59 @@ def app_root():
 
 def data_root():
     """用户数据目录 %APPDATA%\\VideoDownloader：设置、下载历史、未完成的任务、网站登录信息、头像、日志、内核更新。
-    装在 Program Files 里也能写；卸载 / 升级软件不会丢。B站登录和网盘账号本来就在这里。"""
-    return os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'VideoDownloader')
+    装在 Program Files 里也能写；卸载 / 升级软件不会丢。B站登录和网盘账号本来就在这里。
+    Linux / macOS 放 ~/.local/share/VideoDownloader；环境变量（XDG_DATA_HOME / APPDATA）指到别处时跟着走，
+    便携使用和测试都靠它换一份数据。"""
+    if os.name == 'nt':
+        return os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'VideoDownloader')
+    xdg = os.environ.get('XDG_DATA_HOME')
+    if xdg:
+        return os.path.join(xdg, 'VideoDownloader')
+    appdata = os.environ.get('APPDATA')      # 便携 / 测试：显式指定时优先，和 Windows 下行为一致
+    if appdata:
+        return os.path.join(appdata, 'VideoDownloader')
+    return os.path.join(os.path.expanduser('~/.local/share'), 'VideoDownloader')
 
 
 ROOT = app_root()
 DATA = data_root()
 CONFIG_PATH = os.path.join(DATA, 'config.json')
-DEFAULT_DOWNLOAD_DIR = os.path.join(os.path.expanduser('~'), 'Downloads', '链接解析下载器')
+def _xdg_download_dir():
+    """Linux 下系统设置的下载目录：~/.config/user-dirs.dirs 里的 XDG_DOWNLOAD_DIR，读不到再问 xdg-user-dir。"""
+    home = os.path.expanduser('~')
+    cfg = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.join(home, '.config'), 'user-dirs.dirs')
+    try:
+        with open(cfg, encoding='utf-8') as f:
+            for line in f:
+                if not line.strip().startswith('XDG_DOWNLOAD_DIR'):
+                    continue
+                value = line.split('=', 1)[1].strip().strip('"').replace('$HOME', home)
+                if os.path.isabs(value):
+                    return value
+    except (OSError, IndexError):
+        pass
+    exe = shutil.which('xdg-user-dir')
+    if exe:
+        try:
+            out = subprocess.run([exe, 'DOWNLOAD'], capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            out = ''
+        if out and os.path.isabs(out) and out != home:
+            return out
+    return None
+
+
+def default_download_dir():
+    """默认下载目录：系统「下载」文件夹下的 链接解析下载器 子目录。
+    Windows 用 ~/Downloads；Linux 跟随 XDG（中文系统上通常是 ~/下载，不是 ~/Downloads）。"""
+    base = _xdg_download_dir() if os.name != 'nt' else None
+    if not base:
+        base = os.path.join(os.path.expanduser('~'), 'Downloads')
+    return os.path.join(base, '链接解析下载器')
+
+
+DEFAULT_DOWNLOAD_DIR = default_download_dir()
+_LEGACY_DOWNLOAD_DIR = os.path.join(os.path.expanduser('~'), 'Downloads', '链接解析下载器')
 
 # 2.1 之前这些数据放在程序文件夹里
 LEGACY_ITEMS = ('config.json', 'history.db', 'history.db-wal', 'history.db-shm', 'tasks.json', 'cookies', 'avatar')
@@ -209,6 +255,10 @@ class Settings:
         s.max_concurrent = min(max(int(s.max_concurrent or 3), 1), 10)
         s.fragment_threads = min(max(int(s.fragment_threads or 4), 1), 16)
         s.connections = min(max(int(s.connections or 8), 1), 32)
+        if s.download_dir == _LEGACY_DOWNLOAD_DIR and DEFAULT_DOWNLOAD_DIR != _LEGACY_DOWNLOAD_DIR:
+            # 老版本在非 Windows 上也没读系统设置，默认建了 ~/Downloads；现在挪到系统真正的「下载」目录。
+            # 已经下好的文件不动，历史记录里存的还是原来的路径，照样能打开。
+            s.download_dir = DEFAULT_DOWNLOAD_DIR
         return s
 
     def save(self):
@@ -218,8 +268,32 @@ class Settings:
         os.replace(tmp, CONFIG_PATH)
 
 
+EXE_SUFFIX = '.exe' if os.name == 'nt' else ''
+FFMPEG_NAME = 'ffmpeg' + EXE_SUFFIX
+FFPROBE_NAME = 'ffprobe' + EXE_SUFFIX
+
+
 def ffmpeg_dir():
+    """带 ffmpeg 的目录：优先程序目录下的 ffmpeg（打包版自带），没有就用系统 PATH 里的。
+    Linux / macOS 上用发行版装的 ffmpeg 即可，不用自带一份。找不到返回 None。"""
     for d in (os.path.join(ROOT, 'ffmpeg'), os.path.join(getattr(sys, '_MEIPASS', ROOT), 'ffmpeg')):
-        if os.path.isfile(os.path.join(d, 'ffmpeg.exe')):
+        if os.path.isfile(os.path.join(d, FFMPEG_NAME)):
             return d
-    return None
+    found = shutil.which('ffmpeg')
+    return os.path.dirname(found) if found else None
+
+
+def ffmpeg_path():
+    """ffmpeg 可执行文件的完整路径，找不到返回 None。"""
+    d = ffmpeg_dir()
+    return os.path.join(d, FFMPEG_NAME) if d else None
+
+
+def ffprobe_path():
+    """ffprobe 可执行文件的完整路径，找不到返回 None。"""
+    d = ffmpeg_dir()
+    if d:
+        p = os.path.join(d, FFPROBE_NAME)
+        if os.path.isfile(p):
+            return p
+    return shutil.which('ffprobe')
