@@ -2,7 +2,9 @@
 
 把分享链接粘贴进来，就能下载里面的视频、图片和文件。抖音、B站、YouTube、X 等上千个网站，百度、夸克等网盘，还有磁力链接、Telegram 都行。
 
-免费、开源，有 Windows 电脑版和安卓版。这个仓库是 Linux 维护 fork，另外提供源码运行的 Linux 版（见 [LINUX.md](LINUX.md)）。使用前请先看 [使用条款与免责声明](#使用条款与免责声明)。
+免费、开源，有 Windows 电脑版和安卓版。本分支 `linux-port` 是无插件 Linux 功能复刻版，按 [LINUX.md](LINUX.md) 从源码运行；插件版功能在本仓库的 `main` 分支。
+
+> **分支说明（本分支：`linux-port`）**：`linux-port` 始终作为原版 link-downloader 的 Linux 实现维护：保留原版功能和界面，只加入 Linux 平台适配，不包含插件宿主、插件页面或插件 API。插件版功能（设置里的「插件」、插件页面和插件扩展 API）在本仓库的 `main` 分支；原作者的上游主线保存在 `upstream-main` 支线。两条版本线分开维护，插件改动不会合并进 `linux-port`。
 
 **[下载最新版](https://github.com/MoyerZhang-Claude/link-downloader/releases/latest)** · [新手帮助](使用文档/新手帮助.md) · [功能说明](使用文档/功能说明.md) · QQ 交流群 **1139904997**
 
@@ -16,7 +18,20 @@
 
 （截图是前几个版本的，现在多了 Telegram、PikPak 等分区。）
 
+## Linux 版说明与依赖
+
+本分支没有打包好的 Linux 安装程序，按 [LINUX.md](LINUX.md) 从源码运行：先运行 `./安装依赖.sh`，再运行 `./启动.sh`；要把图标放进应用菜单，运行 `./安装应用图标.sh`。
+
+依赖声明：
+
+- **系统**：Linux（macOS 未测试）；`python3` 3.10+、`ffmpeg`。Ubuntu / Debian 可以运行 `sudo apt install ffmpeg`。
+- **Python 包**（版本锁定在 [requirements-linux.txt](requirements-linux.txt)）：`yt-dlp[default,curl-cffi]==2026.12.12`、`yt-dlp-ejs==0.9.0`、`curl_cffi==0.16.3`、`PySide6-Essentials==6.12.0`、`segno==1.6.6`、`zxing-cpp==3.2.2`。
+- **可选组件**：Node.js 或 Deno 用于 YouTube 等站点的 JS 验证（软件也可自行下载 Deno 组件）；Chromium 系浏览器（Edge / Chrome / Chromium / Brave / Vivaldi）用于网站登录和网页嗅探；Go 1.27+ 只在自行编译 `pan/bin/pan-engine`（网盘、Telegram、磁力功能）时需要。
+- 本分支不包含插件功能，也不包含插件宿主依赖；插件版在 `main` 分支，插件包依赖由插件自行携带。
+
 ## 下载
+
+以下发布包由原作者提供；Linux 版请按上面的源码方式运行。
 
 打开 [发布页](https://github.com/MoyerZhang-Claude/link-downloader/releases/latest)，在最下面的 Assets 里选一个文件（x.x.x 是版本号；里面的「Source code」是源代码，不用下）：
 
@@ -28,7 +43,7 @@
 
 - **升级**：有新版本时软件里会提示，点一下就能下载安装。安装包直接装在旧版上面就行；免安装版解压成一个新的文件夹来用。设置、登录、历史记录都还在。
 - **GitHub 下载慢、下不动**：发布页的更新说明开头有镜像下载地址，软件的更新窗口里也有「用镜像下载」。
-- **Linux**：这个 Linux fork 没有打包好的安装程序，按 [LINUX.md](LINUX.md) 用源码运行：先运行 `./安装依赖.sh`，再运行 `./启动.sh`。
+- **Linux**：本分支（无插件 Linux 功能复刻版）没有打包好的安装程序，按 [LINUX.md](LINUX.md) 用源码运行：先运行 `./安装依赖.sh`，再运行 `./启动.sh`。
 
 ## 三步上手
 
@@ -77,7 +92,7 @@
 
 ## 支持的平台
 
-官方只维护 Windows 和安卓版，没有苹果（macOS、iOS）和 Linux 版，相关适配的 PR 不会合并（[为什么](使用文档/开发说明.md#平台支持说明)）。本仓库是 Linux fork，额外提供 Linux 源码运行方式（见 [LINUX.md](LINUX.md)）；Linux 扩展能力由插件另行安装和启用，不随 Linux 版本发布。
+官方只维护 Windows 和安卓版，没有苹果（macOS、iOS）和 Linux 版，相关适配的 PR 不会合并（[为什么](使用文档/开发说明.md#平台支持说明)）。本 fork 的 `linux-port` 分支是原版功能的 Linux 功能复刻版，源码运行方式见 [LINUX.md](LINUX.md)；插件版功能在仓库的 `main` 分支，不随 `linux-port` 发布。
 
 想自己编译、改代码，看 [开发说明](使用文档/开发说明.md)。
 
