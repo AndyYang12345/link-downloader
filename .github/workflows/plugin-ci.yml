@@ -50,7 +50,7 @@ jobs:
   build:
     name: Linux 可分发构建
     needs: tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -129,6 +129,16 @@ jobs:
             python tools/build_linux.py
           fi
 
+      - name: 构建 Debian 安装包
+        env:
+          BUILD_LABEL: ${{ steps.meta.outputs.label }}
+        run: |
+          if [ -n "$BUILD_LABEL" ]; then
+            python tools/build_deb.py --label "$BUILD_LABEL"
+          else
+            python tools/build_deb.py
+          fi
+
       - name: 启动烟测
         run: |
           set -euo pipefail
@@ -141,6 +151,13 @@ jobs:
           echo "fcitx5 plugin: $fcitx"
           if ldd "$fcitx" | grep -q 'not found'; then
             ldd "$fcitx"
+            exit 1
+          fi
+          deb=$(find dist -maxdepth 1 -type f -name 'link-downloader-plugin_*_amd64.deb' | head -n 1)
+          if [ -z "$deb" ]; then echo '没有生成 Debian 安装包'; exit 1; fi
+          dpkg-deb --info "$deb" >/dev/null
+          if ! dpkg-deb --contents "$deb" | grep -q 'platforminputcontexts/libfcitx5platforminputcontextplugin.so'; then
+            echo 'Debian 包里没有 fcitx5 输入法插件'
             exit 1
           fi
           mkdir -p "$tmp/run"
@@ -160,7 +177,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: LinkDownloader-linux-x86_64
-          path: dist/LinkDownloader-*-linux-x86_64.tar.gz
+          path: |
+            dist/LinkDownloader-*-linux-x86_64.tar.gz
+            dist/link-downloader-plugin_*_amd64.deb
           if-no-files-found: error
 
   release:
@@ -185,9 +204,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
           tag="$GITHUB_REF_NAME"
-          asset=$(find dist -maxdepth 1 -type f -name 'LinkDownloader-*-linux-x86_64.tar.gz' -print -quit)
-          if [ -z "$asset" ]; then
+          assets=(dist/LinkDownloader-*-linux-x86_64.tar.gz dist/link-downloader-plugin_*_amd64.deb)
+          if [ "${#assets[@]}" -eq 0 ]; then
             echo '找不到发布包'
             exit 1
           fi
@@ -198,12 +218,12 @@ jobs:
             notes_args=(--generate-notes)
           fi
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "$asset" --clobber
+            gh release upload "$tag" "${assets[@]}" --clobber
             if [ -f "$notes_file" ]; then
               gh release edit "$tag" --title "$tag" --notes-file "$notes_file"
             fi
           else
-            gh release create "$tag" "$asset" --title "$tag" "${notes_args[@]}"
+            gh release create "$tag" "${assets[@]}" --title "$tag" "${notes_args[@]}"
           fi
           gh release view "$tag" --json tagName,isPrerelease,assets \
             --jq '{tag: .tagName, prerelease: .isPrerelease, assets: [.assets[] | {name, size}]}'

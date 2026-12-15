@@ -6,10 +6,12 @@
 
 ## 下载
 
-- [v2.8.1-plugin.2](https://github.com/AndyYang12345/link-downloader/releases/tag/v2.8.1-plugin.2)：当前 Linux 插件版预构建包，文件名为 `LinkDownloader-2.8.1-plugin.2-linux-x86_64.tar.gz`。
+- [v2.8.1-plugin.3](https://github.com/AndyYang12345/link-downloader/releases/tag/v2.8.1-plugin.3)：当前 Linux 插件版发布，提供以下两个 x86_64 文件：
+  - 便携包：`LinkDownloader-2.8.1-plugin.3-linux-x86_64.tar.gz`。解压整个文件夹后运行 `LinkDownloader/LinkDownloader`。
+  - Debian / Ubuntu 安装包：`link-downloader-plugin_2.8.1+plugin.3-1_amd64.deb`。安装命令：`sudo apt install ./link-downloader-plugin_2.8.1+plugin.3-1_amd64.deb`。
 - 后续版本见 [GitHub Releases](https://github.com/AndyYang12345/link-downloader/releases)。
 
-解压后运行 `LinkDownloader/LinkDownloader`；详细运行环境、插件安装和数据目录见压缩包内 `README-Linux.txt`。需要系统 `ffmpeg`，网站登录和验证需要 Chromium 系浏览器。本包不需要安装 Python。
+当前 `.deb` 构建于 Ubuntu 24.04 x86_64，要求 glibc 2.38 及以上；其他发行版可使用便携包。详细运行环境、插件安装和数据目录见压缩包内 `README-Linux.txt` 或安装包的 `/usr/share/doc/link-downloader-plugin/`。需要系统 `ffmpeg`，网站登录和验证需要 Chromium 系浏览器。两种包都不需要安装 Python。
 
 ## 分支说明
 
@@ -110,12 +112,15 @@ cd pan && go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o b
 ```bash
 .venv/bin/python tools/build_linux.py
 # 可选：指定产物标签
-.venv/bin/python tools/build_linux.py --label 2.8.1-plugin.2
+.venv/bin/python tools/build_linux.py --label 2.8.1-plugin.3
+.venv/bin/python tools/build_deb.py --label 2.8.1-plugin.3
 ```
 
-输出在 `dist/LinkDownloader-<label>-linux-x86_64.tar.gz`。归档里有冻结后的 `LinkDownloader` 可执行文件、`LICENSE`、`README-Linux.txt`（启动方式、运行环境、输入法和插件安装说明）以及第三方组件许可证。目标机器仍需要系统 `ffmpeg`，以及可选的 Chromium 系浏览器；站点插件包本身不随宿主包发布。
+输出在 `dist/LinkDownloader-<label>-linux-x86_64.tar.gz` 和 `dist/link-downloader-plugin_<Debian 版本>_<架构>.deb`（Debian 版本会把 `-plugin.` 映射为 `+plugin.` 并加 `-1` 修订号）。归档里有冻结后的 `LinkDownloader` 可执行文件、`LICENSE`、`README-Linux.txt`（启动方式、运行环境、输入法和插件安装说明）以及第三方组件许可证；`.deb` 包含同样的程序和输入法插件，并带桌面启动项、图标和文档。目标机器仍需要系统 `ffmpeg`，以及可选的 Chromium 系浏览器；站点插件包本身不随宿主包发布。
 
-每次推送和 PR 会在 GitHub Actions 的「插件版 CI/CD」工作流里运行完整离线测试，并构建、烟测这个 Linux 分发包；成功后可在该次运行的 Artifacts 里下载。推送 `v*-plugin.*` 标签时，工作流会把构建好的 tar.gz 自动附加到对应的 GitHub Release（例如 `v2.8.1-plugin.2`）。
+构建 `.deb` 需要系统有 `dpkg-deb`（Ubuntu / Debian 默认自带）；当前 CI 在 Ubuntu 24.04 x86_64 上构建，需要 glibc 2.38 及以上。
+
+每次推送和 PR 会在 GitHub Actions 的「插件版 CI/CD」工作流里运行完整离线测试，并构建、烟测这两个 Linux 包；成功后可在该次运行的 Artifacts 里下载。推送 `v*-plugin.*` 标签时，工作流会把 tar.gz 和 `.deb` 自动附加到对应的 GitHub Release（例如 `v2.8.1-plugin.3`）。
 
 ## 使用
 
