@@ -2,16 +2,17 @@
 
 状态：已实现（API v1）；H0～H4 与首个插件 Hanime v0.1.0 已完成并通过离线及集成回归  
 日期：2026-12-15  
-开发分支：`feat/plugin`（从 `linux-port` 签出；验收完成后合并回 `linux-port`）  
+开发分支：`main`（插件版开发主线；无插件 Linux 版在 `linux-port`；上游支线在 `upstream-main`）
+
 相关仓库：[Hanime 插件仓库](</home/harekasa/hanime-plugin>)（插件包代码、[设计](</home/harekasa/hanime-plugin/docs/design.md>)、[可行性报告](</home/harekasa/hanime-plugin/docs/feasibility-report.md>)）
 
 ## 0. 分支与仓库策略
 
-- `main`：原作者上游基线的同步版本；不从 `main` 直接做 Linux 或插件改动。
-- `linux-port`：个人维护的 Linux 移植基线；上游同步（H0）和之后的 Linux 功能都在这里收口。
-- `feat/plugin`：从 `linux-port` 签出的插件宿主开发分支；实现完成后先通过验收，再合并回 `linux-port`。
+- `main`（本分支）：插件版开发主线，包含 Linux 适配和插件宿主；日常功能开发在这里进行。
+- `linux-port`：无插件 Linux 功能复刻分支；只保留原版功能和 Linux 平台适配，始终作为原版的 Linux 实现维护。
+- `upstream-main`：原作者上游主线的支线；只跟随 `origin/main`，不加入本 fork 的自定义修改。
+- 插件版与无插件版分开维护，不把插件改动合并进 `linux-port`；插件功能只在 `main` 提供。
 - Hanime 插件在独立的 `hanime-plugin` 仓库开发和发布；宿主仓库不放插件代码、插件依赖或站点专用常量。
-- 如果后续决定“插件版”和“无插件版”分开维护，可以从 `linux-port` 和合并后的插件基线分别切版本，不需要改 `main`。
 
 ## 1. 目标
 
@@ -72,7 +73,7 @@
 - 离线测试：`tools/test_core_offline.py` 261 个用例通过（17 个按平台跳过），`tools/test_app_update.py` 44 个通过；
 - 冒烟：`main.py --selftest` 中浏览器/安全存储/内核检查通过；`QT_QPA_PLATFORM=offscreen` 启动 15 秒无异常；
 - 浏览器模块在 Linux 上以 Chrome 和 Edge 各做了一次无界面读取测试；
-- 之后从 `linux-port` 创建了 `feat/plugin`。`main` 未改动。
+- 之后从 `linux-port` 创建插件开发分支；本次仓库结构调整后，插件版成为 `main`，原上游 `main` 作为 `upstream-main` 支线保留。
 
 ## 4. 插件包与生命周期
 

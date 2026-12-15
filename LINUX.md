@@ -1,10 +1,16 @@
-# Linux 运行说明（源码版）
+# Linux 运行说明（插件版主线）
 
-官方只发 Windows 安装包和安卓 apk，这个分支让同一份源码在 Linux 上直接跑起来（macOS 应该也能跑，没测）。
-界面、解析、下载走的都是原代码，改动只在“平台相关”的几处，见下面的清单。
+官方只发 Windows 安装包和安卓 apk，本仓库的 `main` 分支是 Linux 插件版主开发线：在原版功能和 Linux 平台适配之上加入通用插件宿主（macOS 应该也能跑，没测）。插件包本身独立发布、另行安装。
 
-当前已同步到上游 **v2.8.1**。`main` 保持上游原版同步；`linux-port` 是 Linux 移植基线；平时不在 `main` 上加功能，
-新功能（例如插件系统、扩展插件）从 `linux-port` 签功能分支开发（当前插件分支为 `feat/plugin`），完成后再合并回来。
+当前基线：上游 **v2.8.1** + Linux 平台适配 + 插件宿主。分支关系：
+
+- `main`（本分支）：插件版开发主线；
+- `linux-port`：无插件 Linux 功能复刻分支，不包含插件宿主；
+- `upstream-main`：只跟随原作者 `main` 的上游支线。
+
+插件宿主的设计、API 和实现说明见 [docs/plugin-system-design.md](docs/plugin-system-design.md)；插件功能不在 `linux-port` 上开发。
+
+下表的「相对原版改了哪些地方」主要是 Linux 平台适配清单；插件宿主相关改动不逐项列在这里。
 
 ## 装依赖
 

@@ -1,7 +1,9 @@
 # 交接文档：link-downloader 插件宿主与 Hanime 插件
 
 最后更新：2026-12-15  
-状态：**宿主插件系统（含关键路径 GUI 桥接测试）与独立 Hanime 插件包 v0.1.0（核心解析/客户端/提取器/PySide6 UI/vendored bs4/zip 打包与宿主集成测试）均已实现并通过全部离线回归；剩余实机 GUI 人工 Cloudflare 验证与真实下载烟测，验收后再将 `feat/plugin` 合并回 `linux-port`。**
+状态：宿主插件系统（含关键路径 GUI 桥接测试）与独立 Hanime 插件包 v0.1.0 已实现并在本地安装验收。
+
+> **本文是插件实现阶段的历史交接快照。** 仓库分支结构已经重组：现在 `main` 是插件版开发主线，`linux-port` 是无插件 Linux 功能复刻分支，`upstream-main` 是只跟随原作者的上游支线。下文中的 `feat/plugin`、合并回 `linux-port` 等旧流程不再适用；当前分支与运行说明以 [README.md](README.md) 和 [LINUX.md](LINUX.md) 为准。
 
 这份文档是交接用的工作记录：目标、当前实现、代码位置、重要设计决定、测试结果、已知缺口和继续顺序。发布/用户文档另见 `docs/plugin-system-design.md` 和插件仓库的 `docs/`。
 
