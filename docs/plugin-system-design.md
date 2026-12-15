@@ -1,309 +1,345 @@
-# link-downloader Linux 插件宿主设计
+# link-downloader 插件宿主：插件接口与设计
 
-状态：已实现（API v1）；H0～H4 与首个插件 Hanime v0.1.0 已完成并通过离线及集成回归  
-日期：2026-12-15  
-开发分支：`main`（插件版开发主线；无插件 Linux 版在 `linux-port`；上游支线在 `upstream-main`）
+状态：Host API v1 已实现；适用于本仓库 `main` 的插件版宿主。  
+最后更新：2026-12-15
 
-相关仓库：[Hanime 插件仓库](</home/harekasa/hanime-plugin>)（插件包代码、[设计](</home/harekasa/hanime-plugin/docs/design.md>)、[可行性报告](</home/harekasa/hanime-plugin/docs/feasibility-report.md>)）
+本文档只规定插件宿主的通用接口、插件包格式和实现方式。具体已支持的插件列表在项目 README 中维护，不在本文档内列出；插件代码和插件依赖也不进入宿主仓库。
 
-## 0. 分支与仓库策略
+## 1. 目标与边界
 
-- `main`（本分支）：插件版开发主线，包含 Linux 适配和插件宿主；日常功能开发在这里进行。
-- `linux-port`：无插件 Linux 功能复刻分支；只保留原版功能和 Linux 平台适配，始终作为原版的 Linux 实现维护。
-- `upstream-main`：原作者上游主线的支线；只跟随 `origin/main`，不加入本 fork 的自定义修改。
-- 插件版与无插件版分开维护，不把插件改动合并进 `linux-port`；插件功能只在 `main` 提供。
-- Hanime 插件在独立的 `hanime-plugin` 仓库开发和发布；宿主仓库不放插件代码、插件依赖或站点专用常量。
+- 插件由独立仓库维护，用户自行安装和启用，**不随宿主发行包发布**。
+- 插件可以注册侧栏页面和 yt-dlp 提取器，接入宿主原生解析卡片与下载队列，使用宿主的浏览器验证、存储、通知和主题能力。
+- 没有插件或插件关闭时，宿主保持原始功能不变；某个插件初始化失败不能拖垮宿主。
+- 插件是运行在宿主进程内的可信本机 Python 代码；v1 不提供沙箱、远程插件商店或自动更新。
+- 安装、启用、关闭和卸载都在重启宿主后生效；v1 不做运行时卸载/热重载。
+- 宿主不包含站点专用解析代码、选择器、域名或插件专用依赖。插件自己的第三方依赖由插件包自行携带。
 
-## 1. 目标
+## 2. 分支与文档
 
-在 Linux 桌面版中增加一套**通用插件宿主**，让独立的插件包可以按需接入原生能力：
+- `main`：插件版宿主和开发主线，本文档对应这一分支。
+- `linux-port`：无插件 Linux 功能复刻分支；不包含插件宿主。
+- `upstream-main`：只跟随原作者上游 `main` 的支线。
+- 已支持插件列表只在 README 中维护；本设计文档不依赖任何具体插件仓库。
 
-- 插件外部发布，用户自行安装、启用；**不随 Linux 版本发布，不进入基础功能路径**；
-- 插件通过稳定的宿主 API 注册网站解析器、添加原生解析/下载任务、提供扩展 UI 页面；
-- 插件可复用宿主的浏览器验证/Cookie 读取、加密存储、通知、外部打开等能力；
-- 没有插件或插件被关闭时，基础软件行为不变；插件初始化失败不能拖垮宿主；
-- Hanime 插件是这个插件系统的第一个使用方，插件本身不写入宿主的站点专用代码。
+宿主侧主要实现：
 
-## 2. 已确认的决策
-
-| 主题 | 决策 |
+| 文件 | 作用 |
 |---|---|
-| 插件仓库 | 新建独立插件仓库；宿主与插件可分别修改、测试、发版 |
-| 宿主基线 | 先把 `linux-port` 同步到上游 v2.8.1，再开始插件宿主实现 |
-| “观看” | 首版通过系统外部播放器/浏览器打开（沿用 get-hanime 的 xdg-open 行为）；内嵌播放器后续再做 |
-| 启用方式 | 宿主设置里开关，重启生效 |
-| 发布方式 | 插件包独立发布；Linux 版本不捆绑，宿主依赖也不因 Hanime 增加站点专用库 |
-| 插件性质 | 本机安装、用户启用的可信 Python 代码，运行在宿主进程内；首版不做沙箱 |
+| `app/plugins/manifest.py` | `plugin.json` 校验和宿主/API 版本兼容检查 |
+| `app/plugins/store.py` | 插件安装目录、启用状态、zip 安全安装/更新/卸载 |
+| `app/plugins/loader.py` | 注入插件 `src`/`vendor` 路径、导入 entry 并调用 `register(context)` |
+| `app/plugins/registry.py` | 进程内 yt-dlp 提取器注册表及回滚 |
+| `app/plugins/api.py` | 传给插件的 Host API v1 上下文 |
+| `app/plugins/manager.py` | 启动加载、页面收集与挂载、错误隔离、回滚 |
+| `app/plugins/web_ui.py` | 浏览器站点验证窗口、Cookie/UA 捕获 |
+| `app/gui.py`、`app/settings_dialog.py` | 侧栏页面、宿主桥接、插件管理界面 |
 
-由上述决策推导出的默认方案（如无异议按此实现）：
+## 3. 插件包与安装
 
-- 插件以 zip/目录形式从本机安装；
-- 插件页面注册在主窗口侧栏的“插件”分组；
-- 插件用 PySide6 构建自己的页面，宿主提供主题令牌、通知、外部打开等公共服务；
-- 宿主提供 yt-dlp、PySide6、curl_cffi 等已有运行库；第三方专用依赖随插件包附带；
-- 插件数据（配置、Cookie、浏览器配置）放在插件自己的数据目录，不混入宿主站点登录。
+### 3.1 zip 结构
 
-## 3. 前置：宿主同步上游 v2.8.1（H0，已完成）
-
-宿主目前是 v2.7.1 加 4 个 Linux 适配提交；上游已发布 v2.8.0 / v2.8.1。两边都没有现成插件系统，因此插件系统需要新增。上游 v2.8 带来微信视频号、抖音合集/短剧、PikPak、录直播、图文选图、失败解释等大量改动，插件宿主必须以同步后的代码为基线。
-
-已知重叠（v2.7.1→两侧都改）的文件：
-
-- `app/app_update.py`、`app/browser.py`、`app/config.py`、`app/core.py`、`app/danmaku.py`、`app/gui.py`、`app/pan.py`、`app/pan_ui.py`、`app/settings_dialog.py`、`app/update_ui.py`；
-- `README.md`、`.github/workflows/r2-release.yml`、`tools/sync_release_to_r2.py`。
-
-同步步骤：
-
-1. 为当前 `linux-port` 建备份分支；
-2. 以**合并提交**方式合入 `origin/main`（上游 v2.8.1），不做历史重写；冲突逐文件保留两侧行为；
-3. 把新增平台相关代码逐处审计（`.exe` 路径、`winreg`、Job、剪贴板、系统打开方式、进程组等）；
-4. 更新 `requirements-linux.txt` 到上游依赖版本（从 v2.8.1 的 `requirements.txt` 去掉只在打包用的项，注意新增的 `zxing-cpp`）；
-5. 运行 `tools/test_core_offline.py`、`tools/test_app_update.py` 等离线测试；在 X11 上启动并完成一次解析/下载冒烟；
-6. 把影响写入 `LINUX.md`，确认 Linux 原有能力（XDG 数据目录、ffmpeg 路径、浏览器发现、单实例、加密存储、剪贴板等）没有回归。
-
-验收：合并后的 Linux 版本可启动、核心解析与下载可用、离线测试通过，之后才能开始 H1。
-
-**完成记录（2026-12-15）**：
-
-- 备份分支：`backup/linux-port-pre-v2.8.1`；
-- 合并提交：`556a207`（`linux-port`，父提交 `57ca91b` 和上游 `55027f1` / v2.8.1）；
-- 冲突文件 `README.md`、`app/browser.py`、`app/core.py`、`app/gui.py` 已逐文件合并；Linux 平台改动保留；
-- 重新适配了上游新增的 `library_ui.py`（`sysopen` / ffmpeg 路径）和 `gif.py` / `core.py` 的新 ffmpeg 调用；
-- `requirements-linux.txt` 已对齐 v2.8.1 依赖（含新增的 `zxing-cpp`）；
-- 离线测试：`tools/test_core_offline.py` 261 个用例通过（17 个按平台跳过），`tools/test_app_update.py` 44 个通过；
-- 冒烟：`main.py --selftest` 中浏览器/安全存储/内核检查通过；`QT_QPA_PLATFORM=offscreen` 启动 15 秒无异常；
-- 浏览器模块在 Linux 上以 Chrome 和 Edge 各做了一次无界面读取测试；
-- 之后从 `linux-port` 创建插件开发分支；本次仓库结构调整后，插件版成为 `main`，原上游 `main` 作为 `upstream-main` 支线保留。
-
-## 4. 插件包与生命周期
-
-### 4.1 包格式
-
-插件包是一个带 `plugin.json` 的目录或 zip，示意：
+插件 zip 的**根目录**必须有 `plugin.json`。推荐结构：
 
 ```text
-hanime-0.1.0.zip
-├── plugin.json
-├── src/
-│   └── hanime_plugin/
-│       ├── __init__.py        # register(context)
-│       └── ...
-├── vendor/                    # 可选，随插件附带的第三方依赖
-├── README.md
-└── LICENSE
+plugin.json
+src/<python_package>/__init__.py
+vendor/<plugin-specific-dependencies>
+LICENSE
+NOTICE.md
 ```
 
-`plugin.json` 草案：
+- `entry` 指向的模块必须能从 `src/`（没有 `src/` 时从插件代码根目录）导入。
+- 插件需要随包分发的第三方 Python 库放在 `vendor/`；宿主不会替插件安装站点专用依赖。
+- 插件可以自带许可证和第三方依赖许可证。插件仓库不包含在宿主发行包里。
 
-```json
-{
-  "id": "hanime",
-  "name": "Hanime 浏览与下载",
-  "version": "0.1.0",
-  "api_version": 1,
-  "min_host_version": "2.8.1",
-  "entry": "hanime_plugin:register",
-  "description": "Hanime 浏览、源地址解析与原生下载",
-  "author": "Harekasa",
-  "license": "GPL-3.0",
-  "adult": true
-}
-```
+安装时宿主会拒绝：
 
-- `id` 只允许小写字母、数字、连字符；安装路径由它决定；
-- `entry` 指向 `模块:函数`，函数接收一个 `PluginContext`；
-- `api_version` 与宿主不兼容时，插件列为不兼容，不加载；
-- 插件运行所需但宿主未提供的第三方包放在 `vendor/`，随包分发并保留许可证；宿主在加载时只把该插件的 `src/`、`vendor/` 加入导入路径。
+- 绝对路径、包含 `..` 的成员路径、符号链接；
+- 根目录没有 `plugin.json` 的 zip；
+- 解压后文件数超过 5000 个或总大小超过 200 MB 的插件包。
 
-### 4.2 安装与数据目录
+### 3.2 清单字段（`plugin.json`）
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `id` | 是 | 小写字母、数字、连字符；`^[a-z0-9][a-z0-9-]{0,63}$` |
+| `name` | 是 | 显示名称 |
+| `version` | 是 | 插件自己的版本号，供用户和设置页显示 |
+| `api_version` | 是 | 必须等于宿主支持的 Host API 版本，当前为 `1` |
+| `entry` | 是 | `模块路径:函数名`，例如 `my_plugin:register` |
+| `description` | 否 | 设置页显示的简介 |
+| `author` | 否 | 作者 |
+| `license` | 否 | 许可名称 |
+| `homepage` | 否 | 项目主页 |
+| `min_host_version` | 否 | 最低宿主版本，按数字部分比较（例如 `2.8.1`） |
+| `adult` | 否 | 是否成人内容插件，默认 `false`；设置页会给出标记 |
+
+`api_version` 与宿主版本是两套兼容检查：
+
+- `api_version` 必须与当前宿主完全相同；
+- `min_host_version` 必须不高于当前宿主版本。
+
+任一检查不通过时，插件在启动时被跳过，错误显示在插件管理页。
+
+### 3.3 数据目录和状态
+
+插件安装根目录默认是 `config.DATA/plugins`（Linux 默认在用户数据目录下）。每个插件的布局：
 
 ```text
-DATA/plugins/
-├── installed.json             # 已安装记录、启用状态、版本、安装时间
-└── <plugin_id>/
-    ├── code/                  # 插件解包代码（只读语义；更新时整体替换）
-    ├── data/                  # 插件配置、加密 Cookie（更新时保留）
-    └── browser/               # 该插件专用浏览器配置（更新时保留）
+plugins/<id>/code/      插件代码（zip 解压后的内容）
+plugins/<id>/data/      插件自己的设置、JSON、加密秘密等
+plugins/<id>/browser/   插件网站验证使用的浏览器配置
+plugins/installed.json  安装记录和启用状态
 ```
 
-实际实现采用 `code/`、`data/`、`browser/` 分离布局，确保插件更新时自动保留配置与浏览器验证数据，且插件间互相隔离。
+- `install_zip()` 安装或更新插件：新安装默认**关闭**；更新同一 `id` 时保留原有启用状态、`data/` 和 `browser/`。
+- `set_enabled()` 只写状态；需要重启宿主后才加载/移除插件。
+- `uninstall(id, remove_data=...)` 删除代码；`remove_data=True` 时一起删除插件的 `data/` 和 `browser/`。
+- 启用状态保存在宿主用户数据目录，插件包本身不保存状态。
 
-- 安装：设置 → 插件 → “从文件安装…”，选择 zip；校验 manifest、api_version、路径安全后复制到插件目录；
-- 新装插件默认不启用，需要用户在插件列表里启用；启用/关闭后提示重启；
-- 卸载删除插件代码；插件数据是否一起删除由确认框说明；
-- 宿主启动时扫描 `installed.json`，只导入已启用的插件；
-- 插件初始化（import、register）异常时记录错误并在插件列表显示原因，本次运行停用该插件，基础功能照常；
-- 插件页面工厂抛异常时在页面位置显示错误提示，不影响其它页面。
+## 4. 生命周期
 
-### 4.3 信任与安全
+```text
+zip 安装（默认 disabled）
+        │
+        ├─ 用户启用 → 重启宿主
+        │        │
+        │        ▼
+        │   PluginManager.load_enabled()
+        │        ├─ 校验 manifest 和 API/宿主版本
+        │        ├─ 创建 PluginStorage 和 PluginContext
+        │        ├─ 加载 entry 模块并调用 register(context)
+        │        └─ 成功后挂载页面、启用提取器
+        │
+        └─ disabled 或初始化失败：不加载该插件
+```
 
-首版明确假设：**插件是用户主动安装的可信代码**，与宿主同进程运行，Python 无法提供真正的权限隔离。manifest 的 `adult` 等标记用于提示，不构成沙箱。实现仍要做：
+- 插件加载成功前会出现一个暂存阶段：页面注册先记在 manager 中，加载失败时一起丢弃。
+- 初始化失败时会清理该插件的提取器注册和页面注册，错误写入 `manager.errors[id]`；其他插件和宿主继续运行。
+- 页面在用户第一次导航到该页时才调用 factory；factory 抛异常、返回非 `QWidget` 时，宿主在页面位置显示错误页，不影响其他页面。
+- 启用/关闭/卸载/更新都需要重启宿主；v1 没有插件卸载回调或热重载。
+- 提取器注册在 host 构造 yt-dlp 时参与组装；插件关闭后重启宿主，对应提取器不再注册。
 
-- zip 解包禁止绝对路径、`..`、符号链接和超大条目，防止安装过程越界写文件；
-- 不在安装时执行任何脚本；
-- 明确告知用户插件可读写本机数据、访问网络，安装前需要信任来源；
-- 插件默认关闭，不自动下载、不自动更新；首版不做签名/目录市场；
-- 插件日志带插件 id 前缀，默认不输出 Cookie 和页面正文。
+## 5. Host API v1
 
-## 5. 宿主 API v1
-
-插件入口：
+插件在 `register(context)` 中拿到 `PluginContext`：
 
 ```python
 def register(context):
-    ...
+    info = context.info
+    context.log.info('loaded')
 ```
 
-`context` 是宿主注入的稳定服务对象。插件不导入宿主内部模块；需要的宿主能力都经 `context` 获取。API 用整数 `API_VERSION = 1` 标识。首版只做下面这些扩展点，新增方法是兼容的，破坏性变化才升 API 版本。
-
-### 5.1 `context.info` 与日志
-
-- `context.info.api_version`、`context.info.host_version`、`context.info.plugin_id`；
-- `context.log.info/warning/error(text)`：写入宿主日志并带插件名字；
-- 插件线程调用 UI 相关服务需要遵守各服务的线程约定。
-
-### 5.2 UI 扩展：`context.ui`
-
-| 能力 | 说明 |
+| 属性 | 说明 |
 |---|---|
-| `add_page(key, title, factory, icon=None)` | 在侧栏“插件”分组注册一个页面；`factory()` 返回 `QWidget`，页面惰性创建；key 在插件内唯一、宿主全局带插件 id 命名空间；`icon` 接受宿主内置图标名（`app/icons.py` 的 `BODIES` 键，未知值回退为 `cube`） |
-| `open_page(key)` | 让主窗口切换到该插件的页面（可选，给快捷入口用） |
-| `notify(text, kind='info')` | 复用宿主通知/提示条 |
-| `alert(title, text)` / `confirm(title, text, ...)` | 宿主风格模态确认框 |
-| `open_external(url)` | 用系统默认播放器/浏览器打开地址，用于“观看” |
-| `run_on_ui(fn)` | 把回调安全地投递到界面线程；插件后台线程更新页面前使用 |
-| `theme` / `on_theme_changed(fn)` | 提供语义颜色、字体缩放、深色标记；宿主切换主题时通知插件刷新 |
+| `context.info` | `PluginInfo`：`api_version`、`host_version`、`plugin_id`、`plugin_name`、`plugin_version` |
+| `context.log` | `info(text)`、`warning(text)`、`error(text)`；日志会带上插件标签 |
+| `context.ui` | 侧栏页面、通知、确认、外部打开、主题 |
+| `context.tasks` | 把 URL 交给宿主原生解析卡片/下载队列 |
+| `context.extractors` | 注册 yt-dlp 提取器 |
+| `context.web` | 人工浏览器站点验证和 Cookie/UA 捕获 |
+| `context.storage` | 插件的 JSON 与加密秘密存储 |
+| `context.network` | 宿主设置的代理 |
 
-约束：
+### 5.1 UI：`context.ui`
 
-- 页面内部布局、图片加载和交互由插件自己用 PySide6 实现；宿主首版不把内部控件类作为公共 API 暴露；
-- 插件页面必须使用宿主主题令牌/字体设置，不能写死颜色；
-- 插件不能直接改主窗口的侧栏、结果列表、设置面板内部；需要原生结果卡片时用 `tasks.add_url`；
-- 插件页面的创建和销毁由宿主管理；禁用/卸载插件要求重启，因此首版不做运行时卸载。
+```python
+context.ui.add_page(key, title, factory, icon=None)
+context.ui.open_page(key)
+context.ui.notify(text, kind='info')       # info / ok / error
+context.ui.alert(title, text)
+context.ui.confirm(title, text, ok='确定', danger=False) -> bool
+context.ui.open_external(url)
+context.ui.run_on_ui(fn)
+context.ui.theme                           # 属性，返回当前主题字典
+context.ui.on_theme_changed(fn)
+```
 
-### 5.3 解析器扩展：`context.extractors`
+页面规则：
 
-- `register(factory, platform_name=None)`：
-  - `factory()` 返回一个 yt-dlp `InfoExtractor` 实例（宿主每次创建 `YoutubeDL` 时调用），插件可以给它注入自己的客户端；
-  - 宿主把这些实例注册进解析、下载和 `Parser._reparse` 使用的 yt-dlp 中；
-  - `platform_name` 用于解析卡片和历史记录中的平台显示名；
-  - 同一 extractor key 冲突时宿主报告冲突并跳过后注册者。
-- 插件应在 `register(context)` 阶段完成注册；宿主解析开始时按当前启用的插件组装提取器；
-- 没有插件时，相关链接仍在 yt-dlp 通用解析/嗅探路径中按基础能力处理。
+- `key` 在单个插件内唯一；宿主内部页面键是 `plugin:<id>:<key>`。
+- `factory` 必须是无参可调用对象，返回 `QWidget`。宿主在用户第一次打开页面时调用它，允许惰性构造界面。
+- `icon` 只能使用宿主内置图标名（`app/icons.py` 的图标名，如 `film`、`play_circle`）；不支持插件自定义图标文件，未知图标或空值回退到 `cube`。
+- 所有界面/控件操作必须在界面线程执行。后台线程完成网络等耗时任务后，用 `context.ui.run_on_ui(fn)` 把更新交回界面线程。
+- `notify` 显示宿主通知条；`alert` 显示宿主提示对话框；`confirm` 返回布尔值；`open_external` 用系统默认程序打开 URL。
+- `theme` 是宿主当前颜色令牌字典的副本，包含 **theme.P** 中的颜色角色（如 `bg`、`surface`、`text`、`text2`、`border`、`accent`、`ok`、`err`），以及 `dark`、`font_families`、`font_scale`、`side_scale`。插件应使用这些值绘制与宿主一致的界面。
+- `on_theme_changed(fn)` 的回调在宿主切换浅色/深色/OLED 主题后执行；回调中应只做刷新样式和重绘。
+- 可选 UI 方法在测试用的无界面 host 上可以缺失；生产宿主会提供全部 UI 桥接方法。
 
-### 5.4 原生任务：`context.tasks`
+### 5.2 提取器：`context.extractors`
 
-- `add_url(url, *, prefer_height=None, auto_download=False)`：
-  - 在主窗口“解析结果”里创建普通结果卡片，走宿主的 `Parser` 与 `DownloadManager`；
-  - 若给出 `prefer_height`，解析完成后自动选中高度匹配的清晰度（找不到时按宿主默认最高画质）；`auto_download=True` 时立即开始下载；
-  - 可以从插件页面的界面回调调用，宿主负责切回解析页并保证线程安全；
-  - 是否重复解析、历史记录、续传、暂停等全部沿用宿主逻辑。
-- 这是插件把解析结果交给原生下载链路的**唯一**入口；不在插件里复制下载队列。
+```python
+context.extractors.register(factory, platform_name=None) -> extractor_key
+```
 
-### 5.5 浏览器验证：`context.web`
+- `factory` 必须返回一个 yt-dlp `InfoExtractor` 实例（或符合其接口的对象）。
+- 宿主在构造 yt-dlp 时调用 factory，并把实例加入 `YoutubeDL`。`extractor_key` 由 `InfoExtractor.ie_key()` 决定，必须在宿主内唯一。
+- `platform_name` 是可选的平台显示名，用于解析结果卡片/历史记录中的平台标记；不提供时宿主使用内置映射或提取器名。
+- 解析入口、格式选择、下载、失败重试和下载历史全部沿用宿主原生流程，插件不需要自己维护下载队列。
+- 插件初始化失败时，注册表按 owner 回滚该插件注册的全部提取器。
 
-首版只提供已验证必要的一项能力：**人工完成站点验证并取回 Cookie/UA**。
+### 5.3 原生任务：`context.tasks`
+
+```python
+context.tasks.add_url(url, prefer_height=None, auto_download=False)
+```
+
+- 把 `url` 作为新的解析卡片加入宿主首页，切到解析页并开始解析。
+- `prefer_height` 是期望的视频高度（如 `720`、`1080`）。解析完成后，宿主在清晰度下拉框中选精确匹配的视频档；找不到时选择最高视频档。它不受宿主「全部仅音频」预设的过滤限制。
+- `auto_download=True` 时，解析成功且选档后直接进入宿主原生下载流程；`False` 时只生成结果卡片。
+- 如果该 URL 已在解析结果里（且不是错误状态），宿主跳过并提示；不会重复建卡。
+- 下载进度、暂停、续传、任务完成都显示在宿主原生界面中。v1 不提供查询任务进度或接收任务完成事件的服务。
+
+### 5.4 浏览器验证：`context.web`
 
 ```python
 capture = context.web.capture_site(
-    "https://example.com/",
-    profile="main",
-    title="登录 / 验证站点",
-    message="在打开的窗口中完成验证，看到正常页面后关闭它。",
-    browser="",                  # 可选：优先浏览器
-    user_agent="",               # 可选：验证窗口与直连共用的 UA
+    url,
+    profile='main',
+    title='站点验证',
+    message='请在浏览器里完成验证。',
+    browser='',                 # 可选，例如 'Chrome'；留空用宿主当前浏览器
+    user_agent='',              # 可选；留空自动读取浏览器 UA
 )
-# 返回 SiteCapture，用户取消时返回 None
-# capture.cookies: [{name, value, domain, path, expires, secure, httpOnly, ...}, ...]
-# capture.user_agent / capture.browser / capture.profile / capture.captured_at
+# SiteCapture 字段：
+#   cookies: list[dict]      当前配置目录里的全部 Cookie（CDP Cookie 结构）
+#   user_agent: str
+#   browser: str
+#   profile: str
+#   captured_at: float
+# 用户取消 / 关闭对话框时返回 None
 ```
 
-- 宿主用独立配置目录以普通窗口（不带调试端口）打开 URL，对话框仅提供「取消」按钮（避免提前强杀浏览器导致 Chrome 尚未落盘 Cookie）；用户验证/登录后正常关闭浏览器窗口，宿主检测到进程组退出后自动以无界面方式读取 Cookie 和 UA；
-- `capture_site` 会阻塞在宿主模态对话框中，**必须在界面线程调用**（后台线程请先通过 `context.ui.run_on_ui` 切回界面线程）；用户取消时返回 `None`；
-- profile 由插件指定，实际目录在插件 `browser/` 下，不能与宿主登录配置目录混用；
-- 宿主使用与主软件相同的代理设置；传给 Chrome 的 `--proxy-server` 会自动规范化为 `scheme://host:port`（去掉路径与结尾斜杠，并将 `socks://` 转为 `socks5://`，避免 `ERR_NO_SUPPORTED_PROXIES`）；
-- 返回的 Cookie 为该浏览器配置中的全部 Cookie，插件需自行按域名过滤并决定是否加密保存；
-- 调用方在界面线程触发时使用宿主自己的忙碌状态/对话框，不阻塞其他插件；
-- 可行性阶段已验证：无 Cookie 时直连/cloudscraper 都被 Cloudflare 挑战，人工验证后直连可用；浏览器验证窗口与直连 UA 必须一致；
-- 这个服务只解决“浏览器人工过验证 + Cookie 读取”，不承诺自动过 Cloudflare。后续如确需无界面 DOM 兜底，再作为 API v1 的增量能力加入；首版 Hanime 插件直接走 HTTP 直连。
+行为：
 
-### 5.6 数据存储：`context.storage`
+- 使用插件自己的配置目录中的普通浏览器窗口打开 URL，**不带调试端口**。配置路径是 `plugins/<id>/browser/<profile>`，因此和宿主登录配置及不同插件互相隔离。
+- 用户完成站点自己的验证（如 Cloudflare、登录等）后必须**正常关闭该浏览器窗口**；宿主检测到窗口进程组结束后，用同一配置无界面启动浏览器读取 Cookie 和 UA，再关闭并返回。窗口没有关闭时不能读取配置。
+- profile 名只允许字母、数字、点、下划线和连字符，最长 40 个字符。
+- 浏览器只支持 Chromium 系（Edge、Chrome、Chromium、Brave、Vivaldi）；`browser` 传给宿主浏览器选择逻辑，不存在时回退到已安装的浏览器。
+- `user_agent` 非空时以该 UA 启动验证窗口并原样返回；为空时从无界面读取的实际 UA 中把 `HeadlessChrome` 修正为 `Chrome` 后返回。
+- 宿主使用用户在宿主设置中配置的代理传给浏览器；末尾斜杠会被规范化，避免 Chrome 的 `ERR_NO_SUPPORTED_PROXIES`。
+- 返回的是该插件配置目录中的全部 Cookie，不做域名过滤；由插件决定保存哪些。
+- 一个宿主进程同一时间只允许一个验证窗口。整个调用是模态阻塞的，必须在界面线程调用。
+- 宿主不实现自动人机验证/自动登录：验证由用户在浏览器里完成；宿主不提供绕过验证的接口。
 
-- `data_dir`：该插件独立数据目录，首版按用户私有权限创建；
-- `load_json(name)` / `save_json(name, data)`：配置和状态；
-- `save_secret(name, bytes)` / `load_secret(name)`：调用宿主的 `secure_store` 加密落盘，用于 Cookie 等敏感数据；
-- 文件名限制在插件目录内，禁止路径穿越；插件间不可互相读取对方的 storage API 数据（但 Python 同进程本质上不设防，见信任模型）。
+### 5.5 存储：`context.storage`
 
-### 5.7 网络与宿主环境
+- 存储根目录是 `plugins/<id>/data/`；POSIX 下目录权限为 `0700`。
+- `load_json(name, default=None)` / `save_json(name, data)`：读取/原子写入 JSON（临时文件 + `os.replace`）。
+- `load_secret(name) -> bytes | None` / `save_secret(name, bytes)`：走宿主的 `secure_store` 加密存储；用于 Cookie、token 等秘密。
+- 文件名不能是绝对路径或包含 `..`；插件应自己管理文件名；宿主不清空插件数据，除非用户在卸载时选择同时删除数据。
+- 也可以使用 `context.storage.data_dir` 指向的数据目录，但应保证内容都是插件自己的数据。
 
-- `context.network.proxy`：宿主当前代理设置（可为空），插件直连请求应与它一致；
-- 宿主提供并保证可导入的运行库：`PySide6`、`yt_dlp`、`curl_cffi`（以及 Python 标准库）；插件专用依赖随插件包附带；
-- 首版不提供通用的宿主 HTTP 客户端服务；插件可用 curl_cffi 自己实现站点客户端，以保持站点逻辑独立。
+### 5.6 网络：`context.network`
 
-## 6. 宿主集成点（实现 H1/H2 时改动）
+- `context.network.proxy` 返回宿主设置里的代理字符串（可能为空）。
+- 插件自己的 HTTP 客户端应使用该代理；宿主的浏览器验证也使用同一设置。
+- v1 不提供默认请求头、Cookie 同步或站点登录服务；需要浏览器态信息的插件应使用 `context.web`。
+- 插件自己的网络请求在自己的线程中执行；不要在界面线程做阻塞网络操作。
 
-- 新增 `app/plugins/`：manifest、manager、loader、context/service 实现、数据/状态管理；
-- `app/gui.py`：初始化插件管理器、在侧栏“插件”分组挂载页面、提供 `tasks.add_url` 的界面桥接；
-- `app/settings_dialog.py`（或同步 v2.8.1 后的设置面板）：新增“插件”管理区；
-- `app/core.py` / `app/extractors.py`：让每个 yt-dlp 会话包含已启用插件的提取器；
-- `app/browser.py`：提供独立 profile、额外参数（UA/代理）、无界面读取 Cookie；Linux 适配；代理 URL 规范化；
-- 插件 UI 主题/通知/外部打开的桥接；
-- 不改 Android 的 `syncPythonCore` 列表；插件宿主仅桌面端生效。普通 Windows 上游也不应被此功能影响（代码尽量放独立模块）。
+## 6. 宿主集成接口
 
-宿主本身不包含任何 Hanime 站点常量、选择器、域名或 UI 文案。
-
-## 7. 双线开发计划
-
-### 宿主线（H）
-
-1. **H0**：同步上游 v2.8.1（见第 3 节）。
-2. **H1**：插件 manifest / 安装 / 状态 / loader / 失败隔离。
-3. **H2**：插件管理界面、侧栏页面注册、主题/通知/外部打开。
-4. **H3**：解析器注册、`tasks.add_url`、`web.capture_site`、storage、network.proxy。
-5. **H4**：SDK 文档、示例/测试插件、回归测试、确认发布包不包含插件。
-
-### Hanime 插件线（P）
-
-1. **P0**：独立插件仓库骨架、manifest、fake host 测试夹具、依赖打包（BeautifulSoup）；
-2. **P1**：移植解析、客户端、浏览器验证调用、加密 Cookie 与提取器；
-3. **P2**：插件页面（首页/搜索/详情）、标签跳转、外部打开；
-4. **P3**：接入原生解析/下载、安装包、集成测试与发布说明。
-
-依赖顺序：
+宿主窗口（目前是 `MainWindow`）需要实现以下桥接方法；`PluginManager` 将它们传给插件的 UI/任务/网络服务：
 
 ```text
-H0 同步 v2.8.1
-    │
-    ├─ H1 → H2 → H3 ─┐
-    │                 ├─ 集成验证（安装→启用→解析→下载）
-    └─ API v1 契约 ─┼─ P0 → P1 → P2 → P3
+plugin_add_page(plugin_id, key, title, factory, icon)
+plugin_open_page(plugin_id, key)
+plugin_notify(plugin_id, text, kind)
+plugin_alert(plugin_id, title, text)
+plugin_confirm(plugin_id, title, text, ok, danger) -> bool
+plugin_open_external(plugin_id, url)
+plugin_run_on_ui(plugin_id, fn)
+plugin_theme() -> mapping
+plugin_on_theme_changed(plugin_id, fn)
+plugin_add_url(plugin_id, url, prefer_height=?, auto_download=?)
+plugin_capture_site(plugin_id, url, profile=?, title=?, message=?, browser=?, user_agent=?)
+plugin_proxy() -> str
 ```
 
-P0 的纯解析可以在 fake host 上先行，P1 需要宿主 `web`/`storage`/`extractors`/`tasks` 的最终签名；因此 API v1 契约要在 H1 开始前冻结。
+- 插件宿主核心不需要 PySide6；`PluginManager(host=None)` 也可用于离线测试。可选桥接方法缺失时按默认值降级；必需桥接方法缺失时抛 `PluginError`。
+- `plugin_add_page` 负责把页面加入侧栏“插件”分组和 `QStackedWidget`；页面工厂在第一次导航时调用。
+- 页面、通知、确认、外部打开和主题方法在界面线程调用；后台线程使用 `plugin_run_on_ui`。
+- 插件页面加入侧栏分组后，没有插件页面时整个分组隐藏；分组展开状态属于宿主的设置数据。
+- 设置页「插件」提供安装 zip、启用/关闭、卸载（保留或删除数据）、显示清单/加载错误及兼容性信息。安装和启停都提示重启后生效。
 
-## 8. 测试与验收
+## 7. 安全与信任模型
 
-- 宿主：mock 测试插件（不随发行包发布）验证加载、启用、页面注册、解析器注册、任务入口、失败隔离；没有插件时启动、解析、下载全部保持原样；损坏 manifest、API 不兼容、zip 越界、插件初始化异常都不能让宿主崩溃；
-- 插件：fake host 测解析器/客户端/页面；真实宿主做端到端安装、启用、Hanime 首页/搜索/详情/外部打开、点击清晰度生成原生卡片并下载；
-- 发布：宿主发布目录/源码包的构建清单确认不含插件；插件包独立 zip 含 manifest、许可证与依赖；
-- 安全：日志不出现 Cookie/视频地址；插件数据目录权限正确；卸载确认；无自动联网安装。
+- 插件运行在宿主进程内，拥有宿主用户的文件和网络权限；v1 **没有沙箱**，不要安装来源不明的插件。
+- 插件 zip 只做路径、符号链接、大小和数量校验；这不是安全沙箱。
+- 新插件默认关闭；安装不等于激活；需要用户手动启用并重启。
+- 没有远程商店、插件签名或自动更新；只允许用户手动安装 zip。
+- 宿主不自动加载插件专用依赖；插件 `vendor/` 中的库由插件自行负责许可与安全。
+- 插件不得依赖宿主的私有内部模块，应只使用本设计文档列出的 Host API；宿主内部实现变化不保证兼容未公开接口。
 
-## 9. 风险与待定
+## 8. 版本与兼容
 
-| 风险 | 应对 |
-|---|---|
-| 上游 v2.8.1 同步冲突、Linux 适配回归 | H0 单独验收，先备份分支，逐文件保留两侧改动；等基线稳定后再加插件钩子 |
-| 插件 API 随宿主升级破坏兼容 | API 版本化、H0 后冻结 v1、插件清单声明兼容范围、在宿主测试中跑示例插件 |
-| 插件是进程内可信代码，无法沙箱 | 明确信任提示、默认关闭、手动安装、无自动升级；后续再评估隔离 |
-| 插件 UI 与宿主风格漂移/主题切换失效 | 提供主题令牌与刷新通知，页面工厂由宿主统一挂载；不暴露内部控件类 |
-| 插件专用依赖污染宿主 | 依赖随插件包附带；宿主只提供通用运行库；Hanime 不加入宿主 requirements |
-| Edge/Chrome 的 UA、代理与验证窗口不一致 | 验证服务由宿主统一启动并返回 UA；代理和 UA 与直连保持一致；首版优先 Chrome |
-| 无界面 DOM 兜底暂不暴露 | 直连已实测可用；若后续站点强制要求浏览器渲染，再增量扩展 `web` 服务 |
-| 启用后需重启 | 设置中明确提示；首版不做运行时卸载，后续另设计 dispose/热切换 |
+- 当前 Host API 版本：`api_version = 1`。
+- 宿主版本当前为 `2.8.1`；插件可用 `min_host_version` 声明最低宿主版本。
+- 宿主和插件各自独立升级：插件更新自己的 `version`，宿主或 API 变化时通过清单兼容检查阻止不匹配插件加载。
+- 破坏性 Host API 变更必须提升 `api_version`；新能力应优先以向后兼容的方式加入。
+- 版本检查失败不会阻止其他插件加载；设置页展示失败原因。
 
-待确认（开始实现前）：
+## 9. 开发一个插件（通用示例）
 
-1. 独立插件仓库的名称、路径和远端；建议 `hanime-plugin`（宿主 API 文档留在宿主仓库）；
-2. 是否接受“本机可信插件、无沙箱、zip 手动安装”的信任模型；
-3. 首版插件页面放在侧栏“插件”分组是否合适；
-4. 是否接受插件专用第三方依赖随插件 zip 附带（Hanime 的 BeautifulSoup），而不是加入宿主 requirements。
+最小插件：
+
+```json
+{
+  "id": "demo",
+  "name": "Demo",
+  "version": "0.1.0",
+  "api_version": 1,
+  "entry": "demo_plugin:register",
+  "min_host_version": "2.8.1",
+  "description": "示例插件",
+  "author": "example",
+  "license": "GPL-3.0",
+  "adult": false
+}
+```
+
+`src/demo_plugin/__init__.py`：
+
+```python
+from PySide6.QtWidgets import QLabel
+
+
+def register(context):
+    context.ui.add_page('home', 'Demo', lambda: QLabel('Hello from demo'), icon='cube')
+    context.log.info('demo loaded')
+```
+
+- 页面 key 在同一插件内不能重复；需要新页面时调用多次 `add_page`。
+- 如果插件提供提取器，用 `context.extractors.register(...)` 注册 `InfoExtractor` 子类的 factory。
+- 如果需要在页面里打开站点验证，使用 `context.web.capture_site(...)`；不要自行启动带调试端口的浏览器。
+- 需要下载时使用 `context.tasks.add_url(...)`，不要自己维护下载队列。
+- 打包时将 `plugin.json`、`src/`、`vendor/` 和所需许可证打成 zip；用户通过设置页安装。
+
+## 10. 测试与验证
+
+宿主离线测试覆盖：
+
+- manifest 校验、API/宿主版本兼容、zip 安装/更新/安全路径；
+- 加载成功/失败回滚、提取器注册与平台名、页面挂载；
+- Host API 的 tasks / web / UI / storage / network 桥接；
+- 插件初始化失败时宿主继续运行。
+
+常用测试命令（在宿主仓库根目录）：
+
+```bash
+.venv/bin/python tools/test_plugins_offline.py
+.venv/bin/python tools/test_core_offline.py
+.venv/bin/python tools/test_app_update.py
+```
+
+插件自己的解析、界面和宿主集成测试应放在插件仓库；跨仓库集成测试建议使用临时数据目录、合成 HTML 和假 HTTP 响应，不依赖真实站点。GitHub Actions 的「插件版检查」工作流运行宿主测试并构建 Linux 分发包。
+
+## 11. 当前限制
+
+- 不提供运行时卸载或热重载；插件更新、启停、卸载后需重启。
+- `tasks.add_url()` 只负责创建宿主原生任务，v1 没有下载进度回调、任务查询或取消 API。
+- 页面 `icon` 只能使用宿主图标名，不支持插件自带图标资源。
+- 浏览器验证必须由用户手动完成并正常关闭窗口；不提供自动验证绕过。
+- 插件没有隔离/权限限制；恶意插件和宿主同权限。
+- 不支持远程插件市场、签名校验或自动更新。
+- 插件页面使用 Qt 控件，需遵守界面线程规则；长耗时操作必须放到后台线程再用 `run_on_ui` 更新界面。

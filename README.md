@@ -19,13 +19,16 @@
 ## 插件宿主
 
 - **用途**：把站点解析、浏览和外部观看做成独立的插件包，通过宿主 API 接入原生解析卡片、下载队列、侧栏页面、浏览器验证、加密存储和通知。
-- **不内置站点插件**：宿主仓库不包含 Hanime 等站点专用代码或站点选择器。
+- **不内置站点插件**：宿主仓库不包含站点专用代码、站点选择器或插件依赖。
 - **安装与启用**：打开「设置 → 插件 → 安装插件…」，选择插件 zip；新插件默认关闭。在插件列表里启用后，**重启软件生效**；关闭同理。
 - **插件页面**：已启用插件可以在侧栏「插件」分组注册页面，例如站点首页、搜索和详情页。
 - **原生下载**：插件可以通过 `tasks.add_url(url, prefer_height=..., auto_download=...)` 把解析交给宿主原生卡片和下载队列。
 - **安全边界**：插件是运行在宿主进程内的可信 Python 代码，和软件使用同一份用户数据；首版**没有沙箱**，请只安装你信任来源的插件包。没有远程商店、自动更新和热加载。
-- **Hanime 插件**：在独立的 `hanime-plugin` 仓库维护和打包，不进入本仓库，也不随本分支发布。需要时先取得它的 zip，再按上面的方法安装。
-- 技术设计与 API 见 [docs/plugin-system-design.md](docs/plugin-system-design.md)；历史实现和测试记录见 [HANDOFF.md](HANDOFF.md)。
+- 技术设计与 API 见 [docs/plugin-system-design.md](docs/plugin-system-design.md)。
+
+## 当前支持的插件
+
+- [Hanime 插件](https://github.com/AndyYang12345/hanime-plugin)：Hanime1.me 浏览、搜索、解析与下载。
 
 ## 安装依赖
 
@@ -51,7 +54,7 @@
   - Go 1.27+：只有需要网盘、Telegram 或磁力功能、必须在本机编译 `pan/bin/pan-engine` 时才需要。
   - `ffmpeg` 不在时，高清视频（需要合并音视频）会无法下载；Ubuntu / Debian 可用 `sudo apt install ffmpeg`。
 
-插件运行的额外第三方库由插件包自己携带（例如 Hanime 插件自带 BeautifulSoup），不写入宿主依赖。
+插件运行的额外第三方库由插件包自己携带（例如有些插件会自带 BeautifulSoup），不写入宿主依赖。
 
 ## 启动
 
@@ -97,7 +100,7 @@ cd pan && go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o b
 
 1. **设置 → 插件**：安装、启用/关闭、卸载插件；安装后需要重启宿主。
 2. **侧栏「插件」分组**：插件启用后注册的页面会出现在这里。
-3. **直接粘贴链接**：插件注册的 yt-dlp 提取器会参与宿主解析，例如粘贴 Hanime 的视频页链接会进入原生的清晰度选择和下载卡片。
+3. **直接粘贴链接**：插件注册的 yt-dlp 提取器会参与宿主解析；粘贴插件所支持站点的链接后，会进入原生的清晰度选择和下载卡片。
 
 ## 测试
 
@@ -109,13 +112,12 @@ cd pan && go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o b
 .venv/bin/python tools/test_app_update.py        # 更新检查逻辑
 ```
 
-Hanime 插件自己的离线、UI 和宿主集成测试在独立插件仓库中维护。
+具体插件的离线、UI 和宿主集成测试由各插件自己的仓库维护。
 
 ## 相关文档
 
 - [LINUX.md](LINUX.md)：Linux 源码运行、依赖、数据目录、适配清单和已知限制。
 - [docs/plugin-system-design.md](docs/plugin-system-design.md)：插件宿主设计、API、生命周期和分支/集成说明。
-- [HANDOFF.md](HANDOFF.md)：插件实现阶段留下的交接与测试记录（其中旧的分支方案已由本 README 的「分支说明」取代）。
 - 上游原作者：[MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader)。
 
 ## 使用条款与免责声明
