@@ -1,8 +1,10 @@
-name: 插件版检查
+name: 插件版 CI/CD
 
 on:
   push:
     branches: [main]
+    tags:
+      - 'v*-plugin.*'
   pull_request:
   workflow_dispatch:
 
@@ -82,8 +84,25 @@ jobs:
           mkdir -p bin
           go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o bin/pan-engine ./cmd/pan-engine
 
+      - name: 计算产物标签
+        id: meta
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            label="${GITHUB_REF_NAME#v}"
+          else
+            label=""
+          fi
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+
       - name: 构建 Linux tar.gz
-        run: python tools/build_linux.py
+        env:
+          BUILD_LABEL: ${{ steps.meta.outputs.label }}
+        run: |
+          if [ -n "$BUILD_LABEL" ]; then
+            python tools/build_linux.py --label "$BUILD_LABEL"
+          else
+            python tools/build_linux.py
+          fi
 
       - name: 启动烟测
         run: |
@@ -111,3 +130,48 @@ jobs:
           name: LinkDownloader-linux-x86_64
           path: dist/LinkDownloader-*-linux-x86_64.tar.gz
           if-no-files-found: error
+
+  release:
+    name: 发布 Linux Release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: LinkDownloader-linux-x86_64
+          path: dist
+
+      - name: 创建或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          asset=$(find dist -maxdepth 1 -type f -name 'LinkDownloader-*-linux-x86_64.tar.gz' -print -quit)
+          if [ -z "$asset" ]; then
+            echo '找不到发布包'
+            exit 1
+          fi
+          notes_file="发布说明/${tag#v}.md"
+          if [ -f "$notes_file" ]; then
+            notes_args=(--notes-file "$notes_file")
+          else
+            notes_args=(--generate-notes)
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$asset" --clobber
+            if [ -f "$notes_file" ]; then
+              gh release edit "$tag" --title "$tag" --notes-file "$notes_file"
+            fi
+          else
+            gh release create "$tag" "$asset" --title "$tag" "${notes_args[@]}"
+          fi
+          gh release view "$tag" --json tagName,isPrerelease,assets \
+            --jq '{tag: .tagName, prerelease: .isPrerelease, assets: [.assets[] | {name, size}]}'

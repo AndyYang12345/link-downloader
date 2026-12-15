@@ -2,7 +2,14 @@
 
 本仓库是 [link-downloader](https://github.com/MoyerZhang-Claude/link-downloader) 的 Linux fork。当前 `main` 分支是插件版，也是这个 fork 的主开发线：它在原版解析、下载和界面能力的基础上加入 Linux 适配和通用插件宿主，插件包则单独安装、按需启用。
 
-原版（Windows / 安卓）的下载、功能说明和官方帮助以[原作者仓库](https://github.com/MoyerZhang-Claude/link-downloader)为准。本 fork 当前只提供 Linux 源码运行方式，不发布 Windows / 安卓安装包。
+原版（Windows / 安卓）的下载、功能说明和官方帮助以[原作者仓库](https://github.com/MoyerZhang-Claude/link-downloader)为准。本 fork 只维护 Linux 插件版，不发布 Windows / 安卓安装包。
+
+## 下载
+
+- [v2.8.1-plugin.1](https://github.com/AndyYang12345/link-downloader/releases/tag/v2.8.1-plugin.1)：首个 Linux 插件版预构建包，文件名为 `LinkDownloader-2.8.1-plugin.1-linux-x86_64.tar.gz`。
+- 后续版本见 [GitHub Releases](https://github.com/AndyYang12345/link-downloader/releases)。
+
+解压后运行 `LinkDownloader/LinkDownloader`；详细运行环境、插件安装和数据目录见压缩包内 `README-Linux.txt`。需要系统 `ffmpeg`，网站登录和验证需要 Chromium 系浏览器。本包不需要安装 Python。
 
 ## 分支说明
 
@@ -90,7 +97,7 @@ cd pan && go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o b
 
 输出在 `dist/LinkDownloader-<label>-linux-x86_64.tar.gz`。归档里有冻结后的 `LinkDownloader` 可执行文件、`LICENSE` 和 `README-Linux.txt`（启动方式、运行环境、插件安装说明）。目标机器仍需要系统 `ffmpeg`，以及可选的 Chromium 系浏览器；插件包本身不随宿主包发布。
 
-每次推送和 PR 会在 GitHub Actions 的「插件版检查」工作流里运行完整离线测试，并构建、烟测这个 Linux 分发包；成功后可在该次运行的 Artifacts 里下载。
+每次推送和 PR 会在 GitHub Actions 的「插件版 CI/CD」工作流里运行完整离线测试，并构建、烟测这个 Linux 分发包；成功后可在该次运行的 Artifacts 里下载。推送 `v*-plugin.*` 标签时，工作流会把构建好的 tar.gz 自动附加到对应的 GitHub Release（例如 `v2.8.1-plugin.1`）。
 
 ## 使用
 
