@@ -35,6 +35,8 @@ from .episode_dialog import EpisodeDialog
 from .folder_dialog import FolderDialog, TextDialog
 from .cloud_ui import CloudMixin, task_cloud_text
 from .pan_ui import PanMixin
+from .plugins.manager import PluginManager
+from .plugins.store import PluginStore
 from .search_panel import SearchPanel
 from .history import PAN, VIDEO, History, video_key
 from .hotkey import GlobalHotkey
@@ -256,6 +258,7 @@ class ResultRow:
         self.picked = None           # 用户在下拉框里手动选的清晰度（格式）：卡片重画后选回去
         self.pick = None             # 图文帖：只下其中几张（第几张的元组）；None = 全部
         self.auto_download = False   # 从选集加入：解析完自动下载
+        self.prefer_height = None    # 插件添加链接时指定的清晰度高度
         self.from_collection = False
         self.collection = None       # 列表卡片（state='list'：B站 主页 / 收藏夹 / 播放列表）：选集窗口的内容
 
@@ -846,6 +849,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._force_quit = False         # 退出时不再问「还有任务没下完」（安装新版本前已经问过了）
         self._app_rel = None             # 查到的软件新版本（app_update.parse_release 的结果）
         self.settings = Settings.load()
+        self.plugin_store = PluginStore()
+        self.plugins = PluginManager(host=self, store=self.plugin_store)
+        self._plugin_theme_callbacks = []
         ui.set_tips(self.settings.show_tips)
         browser.prefer(self.settings.login_browser)
         core.page_fetch = _page_fetch if self.settings.douyin_live else None
@@ -981,6 +987,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                     '系统里找不到 ffmpeg：YouTube、B站 等需要合并音视频的高清格式将无法下载。\n'
                     '先装一个 ffmpeg（Ubuntu / Debian：sudo apt install ffmpeg），再重新打开软件。')
             QTimer.singleShot(300, lambda: ui.alert(self, '没有找到 ffmpeg', hint))
+        self._load_plugins()
 
     # ------------------------------------------------------------ 界面
     def _build_ui(self):
@@ -1070,6 +1077,23 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.navs = {'parse': self.nav_new, 'tasks': self.nav_tasks, 'history': self.nav_hist}
         for n in (self.nav_new, self.nav_search, self.nav_tasks, self.nav_hist):
             nl.addWidget(n)
+        # 插件页面：宿主统一挂载的侧栏「插件」分组，没有插件时整组隐藏
+        self._plugin_navs = {}
+        self._plugin_page_specs = {}
+        self.plugin_nav_box = clear_widget()
+        plugin_lay = QVBoxLayout(self.plugin_nav_box)
+        plugin_lay.setContentsMargins(0, 8, 0, 0)
+        plugin_lay.setSpacing(1)
+        self.plugin_nav_header = ui.SideHeader('插件', bool(self.settings.extra.get('plugins_open', True)))
+        self.plugin_nav_header.toggled_open.connect(self._plugin_nav_toggled)
+        plugin_lay.addWidget(self.plugin_nav_header)
+        self.plugin_nav_items = clear_widget()
+        self.plugin_nav_items_layout = QVBoxLayout(self.plugin_nav_items)
+        self.plugin_nav_items_layout.setContentsMargins(0, 0, 0, 0)
+        self.plugin_nav_items_layout.setSpacing(1)
+        plugin_lay.addWidget(self.plugin_nav_items)
+        self.plugin_nav_box.hide()
+        nl.addWidget(self.plugin_nav_box)
         # 分区 + 最近下载（侧边栏收起时整块藏起来）
         self.side_lists = clear_widget()
         sl.addWidget(self.side_lists)
@@ -1165,6 +1189,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.side_top.setContentsMargins(0 if on else 6, 0, 10, 0)
         for n in (*self.navs.values(), self.nav_search):
             n.set_collapsed(on)
+        if hasattr(self, 'plugin_nav_box'):
+            self._refresh_plugin_nav_visibility()
         self.account.set_collapsed(on)
         self.update_hint.set_collapsed(on)
         self.collapse_btn.setToolTip('展开侧边栏' if on else '收起侧边栏')
@@ -1175,6 +1201,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if self.settings_panel is not None and self.settings_panel.isVisible():
             self.settings_panel.close_panel()
         self.page = page
+        if page not in self.pages:
+            self._ensure_plugin_page(page)
         self.stack.setCurrentWidget(self.pages[page])
         for key, n in self.navs.items():
             n.setChecked(key == page)
@@ -1184,6 +1212,121 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._place_toast()
         if not _nav:
             self._nav_push()
+
+    # ------------------------------------------------------------ 插件宿主桥接
+    def _load_plugins(self):
+        try:
+            self.plugins.load_enabled()
+        except Exception as e:  # noqa: BLE001 - 插件系统不能拖垮主窗口
+            self._append_log('error', f'加载插件失败：{e}')
+
+    def _plugin_nav_toggled(self, on):
+        self.settings.extra['plugins_open'] = bool(on)
+        self._save_settings()
+        self._refresh_plugin_nav_visibility()
+
+    def _refresh_plugin_nav_visibility(self):
+        if not hasattr(self, 'plugin_nav_box'):
+            return
+        has = bool(self._plugin_navs)
+        collapsed = bool(self.settings.sidebar_collapsed)
+        opened = bool(self.settings.extra.get('plugins_open', True))
+        self.plugin_nav_box.setVisible(has)
+        if not has:
+            return
+        self.plugin_nav_header.setVisible(not collapsed)
+        self.plugin_nav_items.setVisible(collapsed or opened)
+
+    def _plugin_error_page(self, plugin_id, title, error):
+        """插件页面构造失败时的占位页：显示错误，不拖垮主窗口。"""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(40, 40, 40, 40)
+        lay.setSpacing(12)
+        head = QLabel(f'插件页面「{title}」打不开')
+        head.setObjectName('headTitle')
+        lay.addWidget(head)
+        detail = QLabel(f'{type(error).__name__}: {error}')
+        detail.setObjectName('metaError')
+        detail.setWordWrap(True)
+        lay.addWidget(detail)
+        lay.addStretch(1)
+        return page
+
+    def _ensure_plugin_page(self, page):
+        """插件页面惰性构造；构造错误留在页面位置，下一次不用重新失败。"""
+        if page in self.pages:
+            return
+        spec = self._plugin_page_specs.get(page)
+        if spec is None:
+            return
+        plugin_id, key, title, factory = spec
+        try:
+            widget = factory()
+            if not isinstance(widget, QWidget):
+                raise TypeError('页面 factory 没有返回 QWidget')
+        except Exception as e:  # noqa: BLE001
+            self._append_log('error', f'插件页面 {plugin_id}/{key} 构造失败：{e}')
+            widget = self._plugin_error_page(plugin_id, title, e)
+        self.pages[page] = widget
+        self.stack.addWidget(widget)
+
+    def plugin_add_page(self, plugin_id, key, title, factory, icon=None):
+        page = f'plugin:{plugin_id}:{key}'
+        if page in self._plugin_page_specs or page in self.pages:
+            self._append_log('warning', f'插件页面重复：{page}')
+            return
+        icon_name = icon if isinstance(icon, str) and icon in icons.BODIES else 'cube'
+        nav = NavItem(title, icon_name)
+        nav.clicked.connect(lambda _=False, p=page: self._go(p))
+        self.navs[page] = nav
+        self._plugin_navs[page] = nav
+        self._plugin_page_specs[page] = (plugin_id, key, title, factory)
+        self.plugin_nav_items_layout.addWidget(nav)
+        nav.set_collapsed(self.settings.sidebar_collapsed)
+        self._refresh_plugin_nav_visibility()
+
+    def plugin_open_page(self, plugin_id, key):
+        page = f'plugin:{plugin_id}:{key}'
+        if page not in self._plugin_page_specs:
+            self._append_log('warning', f'插件页面不存在：{page}')
+            return
+        self._go(page)
+
+    def plugin_notify(self, plugin_id, text, kind='info'):
+        self.notify(text, kind if kind in ('info', 'ok', 'error') else 'info')
+
+    def plugin_alert(self, plugin_id, title, text):
+        ui.alert(self, title, text)
+
+    def plugin_confirm(self, plugin_id, title, text, ok='确定', danger=False):
+        return ui.confirm(self, title, text, ok=ok, danger=bool(danger))
+
+    def plugin_open_external(self, plugin_id, url):
+        try:
+            sysopen.open_path(url)
+        except OSError as e:
+            self._append_log('warning', f'插件打开地址失败：{e}')
+
+    def plugin_run_on_ui(self, plugin_id, fn):
+        self.bridge.ui_call.emit(fn)
+
+    def plugin_theme(self):
+        out = dict(theme.P)
+        out.update({'dark': theme.is_dark(), 'font_families': list(theme.ui_families()),
+                    'font_scale': theme.font_factor('main'), 'side_scale': theme.font_factor('side')})
+        return out
+
+    def plugin_on_theme_changed(self, plugin_id, fn):
+        self._plugin_theme_callbacks.append(fn)
+
+    def plugin_proxy(self):
+        return self.settings.proxy
+
+    def plugin_add_url(self, plugin_id, url, *, prefer_height=None, auto_download=False):
+        n = self._submit_urls([url], auto_download=bool(auto_download), prefer_height=prefer_height)
+        if not n:
+            self.notify('这个链接已经在解析结果里了')
 
     # ------------------------------------------------------------ 后退 / 前进（鼠标侧键、Alt+← / Alt+→）
     def _nav_state(self):
@@ -2163,6 +2306,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 tv.refresh(force=True)
         if self.page == 'history':
             self._refresh_history()
+        for fn in list(self._plugin_theme_callbacks):
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001 - 插件刷新失败不影响宿主换主题
+                log.warning('插件主题回调失败: %s', e)
         for w in QApplication.allWidgets():
             w.update()
 
@@ -2339,7 +2487,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self.composer.clear()
         self._notify_submitted(res)
 
-    def _submit_urls(self, urls, force=False, auto_download=False, from_collection=False):
+    def _submit_urls(self, urls, force=False, auto_download=False, from_collection=False, prefer_height=None):
         if self.fresh and urls:
             # 点过「解析新链接」：这是新的一批，清掉之前的解析结果（正在进行的下载不受影响）
             self._clear_results()
@@ -2354,6 +2502,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             token = self._new_row(url, at=added)
             row = self.rows[token]
             row.auto_download, row.from_collection = auto_download, from_collection
+            row.prefer_height = prefer_height
             self._start_parse(token)
             added += 1
         if added:
@@ -2432,6 +2581,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             row = self.rows[token]
         row.state, row.video = 'ok', video
         self._render_result(row)
+        if row.prefer_height:
+            self._select_plugin_height(row, row.prefer_height)
+            row.prefer_height = None
         self._update_res_label()
         self._bili_recheck_soon()           # 能解析说明网络通了：左下角还显示「连不上 B站」的话马上重查
         self._record_parse(VIDEO, video_key(video.info), video.title, video.platform, video.uploader,
@@ -2639,7 +2791,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             act.setSpacing(4)
             combo = Combo()
             shown = v.options
-            if self.settings.preset in AUDIO_PRESETS:      # 「全部仅音频」：列表里只放音频
+            if self.settings.preset in AUDIO_PRESETS and not row.prefer_height:      # 「全部仅音频」：列表里只放音频
                 shown = [o for o in v.options if o.kind == 'audio' or o.format == row.picked] or v.options
             for opt in shown:
                 combo.addItem(core.picked_label(opt.label, v.info, row.pick) if opt.kind == 'gallery' else opt.label, opt)
@@ -2977,6 +3129,29 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             row.picked = None
             if row.state == 'ok':
                 self._apply_preset(row)
+
+    def _select_plugin_height(self, row, height):
+        """插件要求按指定高度下载：有对应视频档就选它，没有就选最高的视频档。"""
+        combo = row.combo
+        if combo is None:
+            return
+        try:
+            want = int(height)
+        except (TypeError, ValueError):
+            return
+        videos = []
+        for i in range(combo.count()):
+            opt = combo.itemData(i)
+            if opt is not None and opt.kind == 'video' and opt.res:
+                videos.append((i, opt))
+        if not videos:
+            return
+        fit = next(((i, opt) for i, opt in videos if opt.res == want), None)
+        if fit is None:
+            fit = max(videos, key=lambda x: x[1].res)
+        i, opt = fit
+        combo.setCurrentIndex(i)
+        row.picked = opt.format
 
     # ------------------------------------------------------------ 下载
     def _download_row(self, token, quiet=False):

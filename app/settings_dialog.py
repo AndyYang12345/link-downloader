@@ -18,11 +18,13 @@ from .config import (
     BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DANMAKU_AREAS, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
     SUBFOLDER_MODES, has_legacy_data, import_legacy,
 )
+from .plugins.manifest import compatible
+from .plugins.store import StoreError
 from .ui import Combo, HLine, IconButton, NavItem, Segmented, Toggle
 
 PAGES = [('general', '常规', 'settings'), ('fonts', '字体', 'type'), ('download', '下载', 'download'), ('danmaku', '字幕与弹幕', 'subtitles'),
          ('notify', '通知', 'bell'), ('network', '网络与登录', 'globe'), ('core', '解析内核', 'cube'),
-         ('about', '关于', 'info')]
+         ('plugins', '插件', 'grid'), ('about', '关于', 'info')]
 
 
 def _label(text, name, wrap=False):
@@ -203,6 +205,8 @@ class SettingsPanel(ui.Overlay):
         if key == 'network':
             self._check_sites()
             self._check_pans()
+        elif key == 'plugins':
+            self.refresh_plugins()
 
     def _section(self, lay, title, first=False):
         if not first:
@@ -1118,11 +1122,175 @@ class SettingsPanel(ui.Overlay):
                 self.win.notify(f'已连接谷歌云盘：{email}', 'ok')
         self.win.cloud_login(done)
 
-    # ------------------------------------------------------------ 关于
+    # ------------------------------------------------------------ 帮助 / 插件
     def _page_help(self, lay):
         from .help_ui import HelpPage
         self.help_page = HelpPage(self, lay)
 
+    # ------------------------------------------------------------ 插件
+    def _page_plugins(self, lay):
+        self._section(lay, '插件', first=True)
+        btns = QHBoxLayout()
+        btns.setSpacing(6)
+        btns.addWidget(_btn('安装插件…', self._plugin_install, 'primary'))
+        btns.addWidget(_btn('打开插件目录', self._plugin_open_dir))
+        self._row(lay, '插件包', '插件是独立发布的扩展包，不随本软件一起发布。只安装你信任来源的包：插件代码在本机运行，'
+                  '和本软件使用同一份数据。安装、启用、关闭或卸载后，重启软件生效。', btns, tip=False)
+        self.plugin_message = _label('', 'rowDesc', wrap=True)
+        self.plugin_message.hide()
+        lay.addSpacing(6)
+        lay.addWidget(self.plugin_message)
+        self.plugin_restart_note = _label('', 'rowDesc', wrap=True)
+        self.plugin_restart_note.hide()
+        lay.addWidget(self.plugin_restart_note)
+        self.plugin_list = QVBoxLayout()
+        self.plugin_list.setSpacing(0)
+        lay.addLayout(self.plugin_list)
+        self.refresh_plugins()
+
+    def _plugin_row(self, lay, title, meta, status, buttons=None, error=False):
+        lay.addWidget(HLine())
+        w = _clear()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 13, 0, 13)
+        h.setSpacing(24)
+        left = QVBoxLayout()
+        left.setSpacing(3)
+        left.addWidget(_label(title, 'rowLabel'))
+        if meta:
+            left.addWidget(_label(meta, 'rowDesc', wrap=True))
+        if status:
+            left.addWidget(_label(status, 'metaError' if error else 'rowDesc', wrap=True))
+        h.addLayout(left, 1)
+        if buttons is not None:
+            h.addLayout(buttons)
+        lay.addWidget(w)
+
+    def _set_plugin_message(self, text, error=False):
+        if not hasattr(self, 'plugin_message'):
+            return
+        self.plugin_message.setObjectName('metaError' if error else 'rowDesc')
+        self.plugin_message.setText(text or '')
+        self.plugin_message.setVisible(bool(text))
+        self.plugin_message.style().unpolish(self.plugin_message)
+        self.plugin_message.style().polish(self.plugin_message)
+
+    def refresh_plugins(self):
+        if not hasattr(self, 'plugin_list'):
+            return
+        _empty(self.plugin_list)
+        loaded = self.win.plugins.loaded()
+        errors = self.win.plugins.errors
+        try:
+            installed = self.win.plugin_store.installed()
+        except StoreError as e:
+            self._plugin_row(self.plugin_list, '插件记录读取失败', '', str(e), error=True)
+            return
+        installed_ids = {p.plugin_id for p in installed}
+        restart = any(pid not in installed_ids for pid in loaded)
+        for info in installed:
+            manifest = info.manifest
+            in_loaded = info.plugin_id in loaded
+            if manifest is not None and info.plugin_id not in errors:
+                if bool(info.enabled) != in_loaded:
+                    restart = True
+        if restart:
+            self.plugin_restart_note.setText('插件状态有变更，重启软件后生效。')
+            self.plugin_restart_note.show()
+        else:
+            self.plugin_restart_note.hide()
+        if not installed:
+            self._plugin_row(self.plugin_list, '还没有安装插件',
+                             '点上面的「安装插件…」选择插件 zip 包；安装后默认关闭，点「启用」并重启软件即生效。', '')
+            return
+        for info in installed:
+            pid = info.plugin_id
+            manifest = info.manifest
+            buttons = QHBoxLayout()
+            buttons.setSpacing(6)
+            if manifest is None:
+                buttons.addWidget(_btn('卸载', lambda p=pid, n=pid: self._plugin_uninstall(p, n), 'danger'))
+                self._plugin_row(
+                    self.plugin_list, pid, '插件清单无效，无法加载。', info.error or '未知错误', buttons, error=True)
+                continue
+            ok, why = compatible(manifest, APP_VERSION)
+            meta = manifest.description
+            bits = []
+            if manifest.author:
+                bits.append(f'作者：{manifest.author}')
+            if manifest.license:
+                bits.append(manifest.license)
+            if manifest.adult:
+                bits.append('仅限成年人')
+            if bits:
+                meta = (meta + '\n' if meta else '') + ' · '.join(bits)
+            error = False
+            if not ok:
+                status, error = f'不兼容：{why}', True
+            elif info.enabled and pid in errors:
+                status, error = f'加载失败：{errors[pid]}', True
+            elif info.enabled:
+                status = '已启用，正在运行' if in_loaded else '已启用；重启后生效'
+            else:
+                status = '已关闭；重启后生效' if in_loaded else '已关闭'
+            if ok:
+                toggle = _btn('关闭' if info.enabled else '启用',
+                              lambda p=pid, e=info.enabled, n=manifest.name: self._plugin_toggle(p, not e, n),
+                              '' if info.enabled else 'primary')
+                buttons.addWidget(toggle)
+            buttons.addWidget(_btn('卸载', lambda p=pid, n=manifest.name: self._plugin_uninstall(p, n), 'danger'))
+            self._plugin_row(self.plugin_list, f'{manifest.name} {manifest.version}', meta, status,
+                             buttons, error=error)
+        # 已加载但安装记录里没有的插件（旧状态残留）也需要重启清理：上面已覆盖
+
+    def _plugin_install(self):
+        start = self.win.settings.extra.get('plugin_install_dir') or os.path.join(os.path.expanduser('~'), 'Downloads')
+        path, _ = QFileDialog.getOpenFileName(self.win, '选择插件包', start, '插件包 (*.zip)')
+        if not path:
+            return
+        try:
+            manifest = self.win.plugin_store.install_zip(path)
+        except Exception as e:  # noqa: BLE001 - 安装失败给用户看，不影响设置面板
+            self._set_plugin_message(f'安装失败：{e}', error=True)
+            return
+        self.win.settings.extra['plugin_install_dir'] = os.path.dirname(path)
+        self.win._save_settings()
+        self._set_plugin_message(
+            f'已安装/更新插件 {manifest.name} {manifest.version}。请在下方设置启用状态，重启软件后生效。')
+        self.refresh_plugins()
+
+    def _plugin_open_dir(self):
+        root = self.win.plugin_store.root
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            sysopen.open_path(str(root))
+        except OSError as e:
+            self._set_plugin_message(f'打不开插件目录：{e}', error=True)
+
+    def _plugin_toggle(self, plugin_id, enabled, name):
+        try:
+            self.win.plugin_store.set_enabled(plugin_id, enabled)
+        except StoreError as e:
+            self._set_plugin_message(f'{name}：{e}', error=True)
+            return
+        self._set_plugin_message(f'{name} 已{"启用" if enabled else "关闭"}，重启软件后生效。')
+        self.refresh_plugins()
+
+    def _plugin_uninstall(self, plugin_id, name):
+        choice = ui.ask(self.win, f'卸载 {name}',
+                        '卸载后重启软件生效。插件自己的数据（设置、Cookie 等）可以保留，以便重新安装；也可以一起删除。',
+                        (('取消', None, ''), ('保留数据', 'keep', ''), ('同时删除数据', 'delete', 'danger')))
+        if not choice:
+            return
+        try:
+            self.win.plugin_store.uninstall(plugin_id, remove_data=(choice == 'delete'))
+        except StoreError as e:
+            self._set_plugin_message(f'卸载 {name} 失败：{e}', error=True)
+            return
+        self._set_plugin_message(f'已卸载 {name}，重启软件后生效。')
+        self.refresh_plugins()
+
+    # ------------------------------------------------------------ 关于
     def _page_about(self, lay):
         lay.addSpacing(10)
         top = QHBoxLayout()
