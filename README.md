@@ -6,7 +6,7 @@
 
 ## 下载
 
-- [v2.8.1-plugin.1](https://github.com/AndyYang12345/link-downloader/releases/tag/v2.8.1-plugin.1)：首个 Linux 插件版预构建包，文件名为 `LinkDownloader-2.8.1-plugin.1-linux-x86_64.tar.gz`。
+- [v2.8.1-plugin.2](https://github.com/AndyYang12345/link-downloader/releases/tag/v2.8.1-plugin.2)：当前 Linux 插件版预构建包，文件名为 `LinkDownloader-2.8.1-plugin.2-linux-x86_64.tar.gz`。
 - 后续版本见 [GitHub Releases](https://github.com/AndyYang12345/link-downloader/releases)。
 
 解压后运行 `LinkDownloader/LinkDownloader`；详细运行环境、插件安装和数据目录见压缩包内 `README-Linux.txt`。需要系统 `ffmpeg`，网站登录和验证需要 Chromium 系浏览器。本包不需要安装 Python。
@@ -77,12 +77,30 @@
 
 Linux 适配细节、数据目录、网盘引擎编译和已知限制见 [LINUX.md](LINUX.md)。
 
+## Linux 输入法（fcitx / fcitx5）
+
+PySide6 的 wheel 自带 Qt 运行时，但不包含 fcitx5 的 Qt6 输入法插件；系统自带的插件通常按发行版较旧的 Qt 编译，和 wheel 内的 Qt 私有 ABI 不匹配。因此，从源码运行时需要为 `.venv` 单独构建一次输入法插件；预构建包已经内置。
+
+Ubuntu / Debian 需要先安装编译工具（其他发行版请使用对应包名）：
+
+```bash
+sudo apt install cmake ninja-build pkg-config extra-cmake-modules gettext \
+  libxkbcommon-dev libxcb1-dev libx11-dev libwayland-dev libgl-dev patchelf
+.venv/bin/pip install -r requirements-ime-build.txt
+.venv/bin/python tools/build_fcitx5_plugin.py --install
+```
+
+安装完成后重启软件。保持系统原有的 `QT_IM_MODULE=fcitx`（或 `ibus`）等设置即可，不需要改成别的值。脚本会下载与当前 PySide6 相同版本的 Qt6 SDK，编译 fcitx5-qt 插件并放进 `.venv` 的 PySide6 插件目录；编译产物、构建信息和许可证在 `build/fcitx5-plugin/`。
+
 ## 构建 Linux 可分发包
 
 预构建包使用 PyInstaller 冻结运行环境，分发给用户后不需要安装 Python。构建前先装好额外的打包依赖和网盘引擎：
 
 ```bash
 .venv/bin/pip install -r requirements-build-linux.txt
+# 输入法插件（也需要按上一节安装系统编译依赖）：
+.venv/bin/pip install -r requirements-ime-build.txt
+.venv/bin/python tools/build_fcitx5_plugin.py --install
 # 需要 Go 1.27+：
 cd pan && go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o bin/pan-engine ./cmd/pan-engine && cd ..
 ```
@@ -92,12 +110,12 @@ cd pan && go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o b
 ```bash
 .venv/bin/python tools/build_linux.py
 # 可选：指定产物标签
-.venv/bin/python tools/build_linux.py --label 2.8.1-plugin
+.venv/bin/python tools/build_linux.py --label 2.8.1-plugin.2
 ```
 
-输出在 `dist/LinkDownloader-<label>-linux-x86_64.tar.gz`。归档里有冻结后的 `LinkDownloader` 可执行文件、`LICENSE` 和 `README-Linux.txt`（启动方式、运行环境、插件安装说明）。目标机器仍需要系统 `ffmpeg`，以及可选的 Chromium 系浏览器；插件包本身不随宿主包发布。
+输出在 `dist/LinkDownloader-<label>-linux-x86_64.tar.gz`。归档里有冻结后的 `LinkDownloader` 可执行文件、`LICENSE`、`README-Linux.txt`（启动方式、运行环境、输入法和插件安装说明）以及第三方组件许可证。目标机器仍需要系统 `ffmpeg`，以及可选的 Chromium 系浏览器；站点插件包本身不随宿主包发布。
 
-每次推送和 PR 会在 GitHub Actions 的「插件版 CI/CD」工作流里运行完整离线测试，并构建、烟测这个 Linux 分发包；成功后可在该次运行的 Artifacts 里下载。推送 `v*-plugin.*` 标签时，工作流会把构建好的 tar.gz 自动附加到对应的 GitHub Release（例如 `v2.8.1-plugin.1`）。
+每次推送和 PR 会在 GitHub Actions 的「插件版 CI/CD」工作流里运行完整离线测试，并构建、烟测这个 Linux 分发包；成功后可在该次运行的 Artifacts 里下载。推送 `v*-plugin.*` 标签时，工作流会把构建好的 tar.gz 自动附加到对应的 GitHub Release（例如 `v2.8.1-plugin.2`）。
 
 ## 使用
 

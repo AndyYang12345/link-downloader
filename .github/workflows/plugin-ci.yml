@@ -51,7 +51,7 @@ jobs:
     name: Linux 可分发构建
     needs: tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -59,7 +59,9 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
-          cache-dependency-path: requirements-build-linux.txt
+          cache-dependency-path: |
+            requirements-build-linux.txt
+            requirements-ime-build.txt
 
       - uses: actions/setup-go@v5
         with:
@@ -70,13 +72,36 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            cmake g++ ninja-build pkg-config extra-cmake-modules gettext \
             patchelf ffmpeg libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 \
             libdbus-1-3 libfontconfig1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
             libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
-            libxcb-xinerama0 libxcb-xkb1 libopengl0
+            libxcb-xinerama0 libxcb-xkb1 libopengl0 \
+            libxkbcommon-dev libxcb1-dev libx11-dev libwayland-dev libgl-dev
 
       - name: 安装 Python 构建依赖
-        run: python -m pip install -r requirements-build-linux.txt
+        run: python -m pip install -r requirements-build-linux.txt -r requirements-ime-build.txt
+
+      - name: 构建并安装 fcitx5 Qt6 输入法插件
+        run: python tools/build_fcitx5_plugin.py --install
+
+      - name: 验证 fcitx5 输入法插件
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import PySide6
+          from PySide6.QtCore import QCoreApplication, QPluginLoader
+
+          app = QCoreApplication([])
+          plugin = (Path(PySide6.__file__).parent / 'Qt' / 'plugins' /
+                    'platforminputcontexts' / 'libfcitx5platforminputcontextplugin.so')
+          loader = QPluginLoader(str(plugin))
+          if not loader.load():
+              raise SystemExit(loader.errorString())
+          print('fcitx5 plugin loaded:', plugin)
+          PY
 
       - name: 编译网盘引擎
         working-directory: pan
@@ -111,6 +136,13 @@ jobs:
           tar -xzf dist/LinkDownloader-*-linux-x86_64.tar.gz -C "$tmp"
           exe=$(find "$tmp" -maxdepth 3 -type f -name LinkDownloader -perm -u+x | head -n 1)
           if [ -z "$exe" ]; then echo '解压后的包里没有可执行文件'; exit 1; fi
+          fcitx=$(find "$tmp" -type f -name libfcitx5platforminputcontextplugin.so | head -n 1)
+          if [ -z "$fcitx" ]; then echo '解压后的包里没有 fcitx5 输入法插件'; exit 1; fi
+          echo "fcitx5 plugin: $fcitx"
+          if ldd "$fcitx" | grep -q 'not found'; then
+            ldd "$fcitx"
+            exit 1
+          fi
           mkdir -p "$tmp/run"
           chmod 700 "$tmp/run"
           set +e

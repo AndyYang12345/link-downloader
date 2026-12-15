@@ -28,6 +28,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 APP_VERSION_RE = re.compile(r"APP_VERSION\s*=\s*'([^']+)'")
 LABEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,80}')
+FCITX_PLUGIN_REL = Path(
+    '_internal/PySide6/Qt/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so')
 
 
 def app_version() -> str:
@@ -50,7 +52,15 @@ def _run_pyinstaller() -> Path:
     return out
 
 
-def _readme(label: str) -> str:
+def _readme(label: str, *, with_ime: bool) -> str:
+    ime_section = '' if not with_ime else """
+输入法
+------
+本包包含与内置 Qt 版本匹配的 fcitx/fcitx5 Qt6 输入法插件，以及 Qt 自带的
+ibus/compose 插件。系统按自己的输入法设置 QT_IM_MODULE 后，可以在软件的
+文本框中正常使用输入法。
+fcitx5-qt 插件的许可证文本位于 THIRD-PARTY-LICENSES/fcitx5-qt/。
+"""
     return f"""LinkDownloader Linux 插件版（{label}）
 
 这是一个预构建的 Linux 可执行包，不需要安装 Python 环境。
@@ -73,7 +83,7 @@ def _readme(label: str) -> str:
   （Edge、Chrome、Chromium、Brave、Vivaldi）之一。
 - YouTube 等站点的 JS 验证会使用系统里的 Node.js / Deno，或由软件自行下载 Deno 组件。
 - 本包已包含网盘引擎 pan-engine；Telegram 如果未内置 API 凭据，可在登录窗口填写。
-
+{ime_section}
 插件
 ----
 本包不包含站点插件。打开「设置 → 插件 → 安装插件…」安装插件 zip，
@@ -105,7 +115,19 @@ def make_archive(label: str) -> Path:
         root.mkdir()
         shutil.copytree(source, root / 'LinkDownloader', symlinks=True)
         shutil.copy2(ROOT / 'LICENSE', root / 'LICENSE')
-        (root / 'README-Linux.txt').write_text(_readme(label), encoding='utf-8')
+        with_ime = (source / FCITX_PLUGIN_REL).is_file()
+        if with_ime:
+            fcitx_files = ROOT / 'build' / 'fcitx5-plugin'
+            licenses = fcitx_files / 'licenses'
+            if not licenses.is_dir():
+                raise SystemExit(
+                    '冻结包包含 fcitx5 输入法插件，但缺少 `build/fcitx5-plugin/licenses`。'
+                    '请先运行 tools/build_fcitx5_plugin.py --install。')
+            shutil.copytree(licenses, root / 'THIRD-PARTY-LICENSES' / 'fcitx5-qt')
+            info = fcitx_files / 'BUILD-INFO.txt'
+            if info.is_file():
+                shutil.copy2(info, root / 'THIRD-PARTY-LICENSES' / 'fcitx5-qt' / 'BUILD-INFO.txt')
+        (root / 'README-Linux.txt').write_text(_readme(label, with_ime=with_ime), encoding='utf-8')
         with tarfile.open(archive, 'w:gz', compresslevel=6) as tf:
             for child in sorted(root.iterdir()):
                 tf.add(child, arcname=f'{root_name}/{child.name}')
