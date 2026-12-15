@@ -98,7 +98,7 @@ fcitx5-qt 插件的许可证文本位于 THIRD-PARTY-LICENSES/fcitx5-qt/。
 ----
 源码、问题反馈和更新：https://github.com/AndyYang12345/link-downloader
 Linux 适配说明：仓库中的 LINUX.md。
-本构建为个人维护的插件版，非原作者官方发行包；使用前请阅读仓库 README 和免责声明。
+本构建为个人维护的插件版，非原作者官方发行包；使用前请阅读仓库 README。
 """
 
 
