@@ -294,6 +294,13 @@ class Browser:
         """浏览器里的全部 Cookie（已经由浏览器自己解密）：[{name, value, domain, path, expires, secure, httpOnly…}]"""
         return self.cdp.call('Storage.getCookies').get('cookies') or []
 
+    def user_agent(self):
+        """当前浏览器的 User-Agent（CDP 的 Browser.getVersion）。"""
+        try:
+            return self.cdp.call('Browser.getVersion').get('userAgent') or ''
+        except BrowserError:
+            return ''
+
     def open_tab(self, url):
         """打开一个新标签页并切到前面，返回 targetId。"""
         tid = self.cdp.call('Target.createTarget', {'url': url}).get('targetId')

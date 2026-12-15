@@ -1323,6 +1323,13 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
     def plugin_proxy(self):
         return self.settings.proxy
 
+    def plugin_capture_site(self, plugin_id, url, *, profile='main', title='', message='', browser='',
+                            user_agent=''):
+        from .plugins.web_ui import capture_site
+        return capture_site(self.central, self.plugin_store.browser_dir(plugin_id), url,
+                            profile=profile, title=title, message=message, browser_name=browser,
+                            user_agent=user_agent, proxy=self.settings.proxy)
+
     def plugin_add_url(self, plugin_id, url, *, prefer_height=None, auto_download=False):
         n = self._submit_urls([url], auto_download=bool(auto_download), prefer_height=prefer_height)
         if not n:
