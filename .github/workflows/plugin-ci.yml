@@ -149,14 +149,16 @@ jobs:
           fcitx=$(find "$tmp" -type f -name libfcitx5platforminputcontextplugin.so | head -n 1)
           if [ -z "$fcitx" ]; then echo '解压后的包里没有 fcitx5 输入法插件'; exit 1; fi
           echo "fcitx5 plugin: $fcitx"
-          if ldd "$fcitx" | grep -q 'not found'; then
-            ldd "$fcitx"
+          ldd "$fcitx" >"$tmp/fcitx-ldd.txt"
+          if grep -q 'not found' "$tmp/fcitx-ldd.txt"; then
+            cat "$tmp/fcitx-ldd.txt"
             exit 1
           fi
           deb=$(find dist -maxdepth 1 -type f -name 'link-downloader-plugin_*_amd64.deb' | head -n 1)
           if [ -z "$deb" ]; then echo '没有生成 Debian 安装包'; exit 1; fi
           dpkg-deb --info "$deb" >/dev/null
-          if ! dpkg-deb --contents "$deb" | grep -q 'platforminputcontexts/libfcitx5platforminputcontextplugin.so'; then
+          dpkg-deb --contents "$deb" >"$tmp/deb-contents.txt"
+          if ! grep -q 'platforminputcontexts/libfcitx5platforminputcontextplugin.so' "$tmp/deb-contents.txt"; then
             echo 'Debian 包里没有 fcitx5 输入法插件'
             exit 1
           fi
