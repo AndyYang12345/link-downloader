@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """构建 Linux 插件版可分发包（PyInstaller + tar.gz）。
 
-用法（在仓库根目录、已装好 requirements-build-linux.txt 的虚拟环境里）：
+用法（在仓库根目录、已装好 requirements-build-linux.txt 的 Python 环境里）：
     .venv/bin/python tools/build_linux.py
+    python tools/build_linux.py          # CI 或已经装了依赖的系统 Python 也可以
     .venv/bin/python tools/build_linux.py --label 2.8.1-plugin.1
 
 依赖：
@@ -38,10 +39,7 @@ def app_version() -> str:
 
 
 def _run_pyinstaller() -> Path:
-    pyinstaller = ROOT / '.venv' / 'bin' / 'python'
-    if not pyinstaller.is_file():
-        raise SystemExit('找不到 .venv/bin/python：先运行 ./安装依赖.sh，并安装 requirements-build-linux.txt')
-    cmd = [str(pyinstaller), '-m', 'PyInstaller', 'build-linux.spec', '--noconfirm', '--clean']
+    cmd = [sys.executable, '-m', 'PyInstaller', 'build-linux.spec', '--noconfirm', '--clean']
     print('运行:', ' '.join(cmd), flush=True)
     result = subprocess.run(cmd, cwd=ROOT)
     if result.returncode:
