@@ -4,6 +4,7 @@
 """
 import itertools
 import json
+import logging
 import re
 import struct
 import threading
@@ -22,6 +23,8 @@ from yt_dlp.utils import (
     traverse_obj,
     url_or_none,
 )
+
+log = logging.getLogger('app')
 
 MOBILE_UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 '
              '(KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1')
@@ -1066,6 +1069,17 @@ def register(ydl):
     fragfix.install()       # 分片下载（HLS / DASH）：修 yt-dlp 一片下不下来就整个失败的毛病（只在传了 vd_frag 时生效）
     for ie in (*CUSTOM_EXTRACTORS, _tiktok_photo_ie()):
         ydl.add_info_extractor(ie())
+    try:
+        from .plugins import registry as plugin_registry
+        specs = plugin_registry.extractor_specs()
+    except Exception as e:  # noqa: BLE001 - 插件系统坏了不能影响基础解析
+        log.warning('读取插件提取器失败：%s', e)
+        specs = []
+    for spec in specs:
+        try:
+            ydl.add_info_extractor(spec.factory())
+        except Exception as e:  # noqa: BLE001
+            log.error('插件 %s 的提取器 %s 不可用：%s', spec.owner, spec.key, e)
     ydl.add_default_info_extractors()
 
 

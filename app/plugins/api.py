@@ -1,0 +1,161 @@
+"""传给插件的 Host API v1 上下文。"""
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from . import registry
+from .manifest import API_VERSION
+
+
+class PluginError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class PluginInfo:
+    api_version: int
+    host_version: str
+    plugin_id: str
+    plugin_name: str = ''
+    plugin_version: str = ''
+
+
+@dataclass(frozen=True)
+class SiteCapture:
+    """context.web.capture_site 的返回值。cookies 每项与浏览器 CDP 的 Cookie 结构一致。"""
+    cookies: list[dict] = field(default_factory=list)
+    user_agent: str = ''
+    browser: str = ''
+    profile: str = ''
+    captured_at: float = field(default_factory=time.time)
+
+
+class _Logger:
+    def __init__(self, plugin_id: str, plugin_name: str):
+        self._log = logging.getLogger(f'app.plugins.{plugin_id}')
+        self._tag = plugin_name or plugin_id
+
+    def info(self, text: str) -> None:
+        self._log.info('[插件:%s] %s', self._tag, text)
+
+    def warning(self, text: str) -> None:
+        self._log.warning('[插件:%s] %s', self._tag, text)
+
+    def error(self, text: str) -> None:
+        self._log.error('[插件:%s] %s', self._tag, text)
+
+
+class _HostService:
+    """所有宿主桥接方法都在这里调用；没有 GUI 的测试环境可以传入 None。"""
+
+    def __init__(self, owner: str, host: Any):
+        self._owner = owner
+        self._host = host
+
+    def _call(self, name: str, *args: Any, required: bool = True, default: Any = None, **kwargs: Any) -> Any:
+        fn = getattr(self._host, name, None) if self._host is not None else None
+        if not callable(fn):
+            if required:
+                raise PluginError(f'宿主没有提供 {name}')
+            return default
+        return fn(*args, **kwargs)
+
+
+class UiService(_HostService):
+    def __init__(self, owner: str, host: Any, page_registrar: Callable[..., Any] | None = None):
+        super().__init__(owner, host)
+        self._page_registrar = page_registrar
+
+    def add_page(self, key: str, title: str, factory: Callable[[], Any], icon: str | None = None) -> None:
+        """注册一个页面；宿主在插件加载成功后挂载。factory 返回 QWidget。"""
+        if self._page_registrar is None:
+            raise PluginError('宿主没有提供页面注册服务')
+        self._page_registrar(self._owner, key, title, factory, icon)
+
+    def open_page(self, key: str) -> None:
+        self._call('plugin_open_page', self._owner, key)
+
+    def notify(self, text: str, kind: str = 'info') -> None:
+        self._call('plugin_notify', self._owner, text, kind, required=False)
+
+    def alert(self, title: str, text: str) -> None:
+        self._call('plugin_alert', self._owner, title, text, required=False)
+
+    def confirm(self, title: str, text: str, ok: str = '确定', danger: bool = False) -> bool:
+        return bool(self._call('plugin_confirm', self._owner, title, text, ok, danger,
+                               required=False, default=False))
+
+    def open_external(self, url: str) -> None:
+        self._call('plugin_open_external', self._owner, url)
+
+    def run_on_ui(self, fn: Callable[[], Any]) -> None:
+        if getattr(self._host, 'plugin_run_on_ui', None):
+            self._call('plugin_run_on_ui', self._owner, fn)
+        else:
+            fn()
+
+    @property
+    def theme(self) -> Any:
+        return self._call('plugin_theme', required=False, default={})
+
+    def on_theme_changed(self, fn: Callable[[], Any]) -> None:
+        self._call('plugin_on_theme_changed', self._owner, fn, required=False)
+
+
+class TaskService(_HostService):
+    def add_url(self, url: str, *, prefer_height: int | None = None, auto_download: bool = False) -> None:
+        self._call('plugin_add_url', self._owner, url,
+                   prefer_height=prefer_height, auto_download=auto_download)
+
+
+class WebService(_HostService):
+    def capture_site(self, url: str, *, profile: str = 'main', title: str = '',
+                     message: str = '', browser: str = '', user_agent: str = '') -> SiteCapture:
+        return self._call('plugin_capture_site', self._owner, url, profile=profile, title=title,
+                          message=message, browser=browser, user_agent=user_agent)
+
+
+class ExtractorService:
+    def __init__(self, owner: str):
+        self._owner = owner
+
+    def register(self, factory: Callable[[], Any], platform_name: str | None = None) -> str:
+        return registry.register_extractor(self._owner, factory, platform_name or '')
+
+
+class NetworkService(_HostService):
+    @property
+    def proxy(self) -> str:
+        value = self._call('plugin_proxy', required=False, default='')
+        return str(value or '')
+
+
+@dataclass
+class PluginContext:
+    info: PluginInfo
+    log: _Logger
+    ui: UiService
+    tasks: TaskService
+    extractors: ExtractorService
+    web: WebService
+    storage: Any
+    network: NetworkService
+
+
+def make_context(*, manifest, storage, host: Any, host_version: str, manager: Any) -> PluginContext:
+    """创建传给插件 register() 的上下文。
+
+    manager 必须提供 register_page(owner, key, title, factory, icon)：
+    页面注册由 manager 统一挂载，这样插件初始化失败时可以丢弃未完成的注册。
+    """
+    owner = manifest.id
+    info = PluginInfo(API_VERSION, host_version, owner, manifest.name, manifest.version)
+    ui = UiService(owner, host, page_registrar=manager.register_page)
+    return PluginContext(
+        info=info, log=_Logger(owner, manifest.name), ui=ui,
+        tasks=TaskService(owner, host), extractors=ExtractorService(owner),
+        web=WebService(owner, host), storage=storage, network=NetworkService(owner, host),
+    )

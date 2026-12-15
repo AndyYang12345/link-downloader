@@ -153,6 +153,13 @@ PLATFORM_NAMES = {
 
 def platform_name(info):
     key = info.get('extractor_key') or info.get('ie_key') or ''
+    try:
+        from .plugins import registry as plugin_registry
+        name = plugin_registry.platform_names().get(key)
+        if name:
+            return name
+    except Exception:  # noqa: BLE001 - 插件系统异常时按内置平台名显示
+        pass
     return PLATFORM_NAMES.get(key, key or '未知')
 
 
