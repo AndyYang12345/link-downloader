@@ -67,6 +67,28 @@
 
 Linux 适配细节、数据目录、网盘引擎编译和已知限制见 [LINUX.md](LINUX.md)。
 
+## 构建 Linux 可分发包
+
+预构建包使用 PyInstaller 冻结运行环境，分发给用户后不需要安装 Python。构建前先装好额外的打包依赖和网盘引擎：
+
+```bash
+.venv/bin/pip install -r requirements-build-linux.txt
+# 需要 Go 1.27+：
+cd pan && go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o bin/pan-engine ./cmd/pan-engine && cd ..
+```
+
+然后执行：
+
+```bash
+.venv/bin/python tools/build_linux.py
+# 可选：指定产物标签
+.venv/bin/python tools/build_linux.py --label 2.8.1-plugin
+```
+
+输出在 `dist/LinkDownloader-<label>-linux-x86_64.tar.gz`。归档里有冻结后的 `LinkDownloader` 可执行文件、`LICENSE` 和 `README-Linux.txt`（启动方式、运行环境、插件安装说明）。目标机器仍需要系统 `ffmpeg`，以及可选的 Chromium 系浏览器；插件包本身不随宿主包发布。
+
+每次推送和 PR 会在 GitHub Actions 的「插件版检查」工作流里运行完整离线测试，并构建、烟测这个 Linux 分发包；成功后可在该次运行的 Artifacts 里下载。
+
 ## 使用
 
 插件版保留了原版的解析、下载、历史记录、登录、网页嗅探和解析内核更新等功能。把视频、图文、网盘或磁力链接粘贴进首页输入框即可解析；原版完整使用说明见[原作者仓库](https://github.com/MoyerZhang-Claude/link-downloader)和仓库内的 `使用文档/`。
