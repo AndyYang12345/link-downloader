@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtWidgets import QLabel
@@ -26,6 +27,21 @@ class _Signals(QObject):
     captured = Signal(object, str)       # (SiteCapture, 错误信息)
 
 
+def _chrome_proxy(proxy):
+    """Chrome 的 --proxy-server 不接受路径或结尾斜杠，且 socks:// 需写成 socks5://。"""
+    value = (proxy or '').strip()
+    if not value:
+        return ''
+    if '://' not in value:
+        return value.rstrip('/')
+    u = urlparse(value)
+    if not u.hostname:
+        return value.rstrip('/')
+    scheme = 'socks5' if u.scheme.lower() == 'socks' else u.scheme
+    port = f':{u.port}' if u.port else ''
+    return f'{scheme}://{u.hostname}{port}'
+
+
 def _launch_window(profile_dir, url, browser_name='', user_agent='', proxy=''):
     exe, actual = browser.find_browser(browser_name)
     if not exe:
@@ -35,9 +51,9 @@ def _launch_window(profile_dir, url, browser_name='', user_agent='', proxy=''):
             '--disable-background-mode']
     if user_agent:
         args.append(f'--user-agent={user_agent}')
-    if proxy:
-        # Chrome 的 --proxy-server 不接受结尾斜杠，否则会直接 ERR_NO_SUPPORTED_PROXIES
-        args.append(f'--proxy-server={proxy.strip().rstrip("/")}')
+    chrome_proxy = _chrome_proxy(proxy)
+    if chrome_proxy:
+        args.append(f'--proxy-server={chrome_proxy}')
     args.append(url)
     if os.name == 'nt':
         proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

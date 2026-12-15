@@ -113,7 +113,7 @@ class TaskService(_HostService):
 
 class WebService(_HostService):
     def capture_site(self, url: str, *, profile: str = 'main', title: str = '',
-                     message: str = '', browser: str = '', user_agent: str = '') -> SiteCapture:
+                     message: str = '', browser: str = '', user_agent: str = '') -> SiteCapture | None:
         return self._call('plugin_capture_site', self._owner, url, profile=profile, title=title,
                           message=message, browser=browser, user_agent=user_agent)
 

@@ -11,10 +11,13 @@ from pathlib import Path
 _TMP = tempfile.mkdtemp(prefix='vd-plugin-test-')
 os.environ['APPDATA'] = _TMP
 os.environ['XDG_DATA_HOME'] = _TMP
+os.environ['XDG_CONFIG_HOME'] = _TMP
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import core  # noqa: E402
 from app.plugins import registry  # noqa: E402
+from app.plugins.api import SiteCapture  # noqa: E402
 from app.plugins.manager import PluginManager  # noqa: E402
 from app.plugins.manifest import ManifestError, compatible, parse_manifest  # noqa: E402
 from app.plugins.storage import PluginStorage, StorageError  # noqa: E402
@@ -226,6 +229,195 @@ def register(context):
             storage.save_json('../outside.json', {})
         with self.assertRaises(StorageError):
             storage.load_secret('/absolute')
+
+
+GUI_PLUGIN_CODE = r'''
+from PySide6.QtWidgets import QLabel
+from yt_dlp.extractor.common import InfoExtractor
+
+
+class BridgeDemoIE(InfoExtractor):
+    IE_NAME = 'bridge_demo'
+    _VALID_URL = r'https?://bridge\.invalid/v/(?P<id>[^/?#]+)'
+
+    def _real_extract(self, url):
+        vid = self._match_id(url)
+        return {
+            'id': vid,
+            'title': f'Bridge Video {vid}',
+            'webpage_url': url,
+            'formats': [
+                {'format_id': '1080p', 'url': f'https://cdn.bridge.invalid/{vid}-1080.mp4',
+                 'ext': 'mp4', 'height': 1080},
+                {'format_id': '720p', 'url': f'https://cdn.bridge.invalid/{vid}-720.mp4',
+                 'ext': 'mp4', 'height': 720},
+                {'format_id': '480p', 'url': f'https://cdn.bridge.invalid/{vid}-480.mp4',
+                 'ext': 'mp4', 'height': 480},
+                {'format_id': 'm4a', 'url': f'https://cdn.bridge.invalid/{vid}.m4a',
+                 'ext': 'm4a', 'vcodec': 'none', 'acodec': 'mp4a.40.2', 'abr': 128},
+            ],
+        }
+
+
+def register(context):
+    context.ui.add_page('home', 'Bridge 页面', lambda: QLabel('bridge-page-ready'), icon='play_circle')
+    context.extractors.register(BridgeDemoIE, platform_name='桥接演示')
+'''
+
+
+class PluginGuiBridgeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from unittest import mock
+        from app import gui
+        from app.plugins import store as plugin_store_mod, web_ui
+
+        registry.reset()
+        self.gui = gui
+        self.web_ui = web_ui
+        self.tmp = Path(tempfile.mkdtemp(prefix='gui-case-', dir=_TMP))
+        self.module = f'bridge_plugin_{self._testMethodName}'.replace('.', '_')
+
+        store = PluginStore(self.tmp / 'plugins')
+        store.install_zip(_make_zip(self.tmp, 'bridge', self.module, code=GUI_PLUGIN_CODE))
+        store.set_enabled('bridge', True)
+
+        def _fake_tray(win):
+            win.tray = None
+
+        self._patches = [
+            mock.patch.object(plugin_store_mod, 'DATA', str(self.tmp)),
+            mock.patch.object(gui.MainWindow, '_check_app_update', lambda self, *a, **kw: None),
+            mock.patch.object(gui.MainWindow, '_check_bili', lambda self, *a, **kw: None),
+            mock.patch.object(gui.MainWindow, '_bili_recheck_soon', lambda self, *a, **kw: None),
+            mock.patch.object(gui.MainWindow, '_setup_tray', _fake_tray),
+            mock.patch.object(gui.MainWindow, '_restore_tasks', lambda self, *a, **kw: None),
+            mock.patch.object(gui.MainWindow, '_resume_retry', lambda self, *a, **kw: None),
+            mock.patch.object(gui.MainWindow, '_secure_cookies', lambda self, *a, **kw: None),
+        ]
+        for p in self._patches:
+            p.start()
+        self.win = gui.MainWindow()
+        self.win._really_quit = True
+        self.win.thumbs.request = lambda *a, **kw: None
+        self.ctx = self.win.plugins.context('bridge')
+
+    def tearDown(self):
+        for timer in (self.win._bili_timer, self.win._tick_timer, self.win._tasks_save_timer,
+                      self.win._render_timer):
+            timer.stop()
+        self.win.close()
+        self.win.deleteLater()
+        self.app.processEvents()
+        for p in reversed(self._patches):
+            p.stop()
+        registry.reset()
+
+    def _make_parsed_video(self, url):
+        y = core.yt()
+        ydl = y.YoutubeDL({'quiet': True, 'no_warnings': True}, auto_init=False)
+        y.extractors.register(ydl)
+        info = ydl.extract_info(url, download=False)
+        options = core.build_options(info)
+        return core.ParsedVideo(
+            url=url, info=info, title=info['title'], uploader='',
+            duration=None, platform=core.platform_name(info),
+            options=options,
+        )
+
+    def _run_add_url(self, url, *, prefer_height=None, auto_download=False):
+        submitted = []
+        self.win.parser.submit = lambda u, on_ok, on_err, on_exp, **kw: submitted.append((u, on_ok))
+        self.ctx.tasks.add_url(url, prefer_height=prefer_height, auto_download=auto_download)
+        self.app.processEvents()
+        for u, on_ok in submitted:
+            on_ok(u, self._make_parsed_video(u))
+        self.app.processEvents()
+        return submitted
+
+    def test_plugin_page_and_add_url_prefer_height(self):
+        self.assertIn('bridge', self.win.plugins.loaded())
+        self.assertIn('plugin:bridge:home', self.win._plugin_navs)
+        self.ctx.ui.open_page('home')
+        self.app.processEvents()
+        self.assertEqual(self.win.page, 'plugin:bridge:home')
+        self.assertEqual(self.win.pages['plugin:bridge:home'].text(), 'bridge-page-ready')
+
+        url = 'https://bridge.invalid/v/100'
+        downloaded = []
+        self.win._download_row = lambda tok, quiet=False: downloaded.append((tok, quiet)) or True
+
+        submitted = self._run_add_url(url, prefer_height=720, auto_download=False)
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(self.win.page, 'parse')
+        self.assertEqual(downloaded, [])
+        row = next(r for r in self.win.rows.values() if r.url == url)
+        self.assertEqual(row.state, 'ok')
+        self.assertEqual(row.video.platform, '桥接演示')
+        self.assertEqual(row.combo.currentData().res, 720)
+        self.assertEqual(row.picked, '720p')
+
+        # 同一 URL 已在解析结果中：跳过重复添加
+        submitted_again = self._run_add_url(url, prefer_height=1080, auto_download=False)
+        self.assertEqual(submitted_again, [])
+        self.assertEqual(len(self.win.rows), 1)
+
+    def test_prefer_height_overrides_audio_preset_and_falls_back_to_highest(self):
+        self.win.settings.preset = 'audio'
+        url1 = 'https://bridge.invalid/v/200'
+        self._run_add_url(url1, prefer_height=720, auto_download=False)
+        row1 = next(r for r in self.win.rows.values() if r.url == url1)
+        self.assertEqual(row1.combo.currentData().kind, 'video')
+        self.assertEqual(row1.combo.currentData().res, 720)
+
+        # 找不到 1440p 时回退到最高视频档 1080p，且 auto_download=True 会触发下载
+        downloaded = []
+        self.win._download_row = lambda tok, quiet=False: downloaded.append(
+            (tok, quiet, self.win.rows[tok].combo.currentData().res)
+        ) or True
+        url2 = 'https://bridge.invalid/v/201'
+        self._run_add_url(url2, prefer_height=1440, auto_download=True)
+        row2 = next(r for r in self.win.rows.values() if r.url == url2)
+        self.assertEqual(row2.combo.currentData().res, 1080)
+        self.assertEqual(len(downloaded), 1)
+        self.assertEqual(downloaded[0][1:], (True, 1080))
+
+    def test_plugin_capture_site_returns_capture_and_none_on_cancel(self):
+        from unittest import mock
+
+        self.win.settings.proxy = 'http://127.0.0.1:7897/'
+        seen = []
+
+        def fake_capture(parent, browser_root, url, **kwargs):
+            seen.append((parent, Path(browser_root), url, kwargs))
+            if 'cancel' in url:
+                return None
+            return SiteCapture(
+                cookies=[{'name': 'cf_clearance', 'value': 'tok', 'domain': '.bridge.invalid'}],
+                user_agent='Mozilla/5.0 Chrome/146.0.0.0 Safari/537.36',
+                browser='Chrome',
+                profile=kwargs['profile'],
+            )
+
+        with mock.patch.object(self.web_ui, 'capture_site', side_effect=fake_capture):
+            cap = self.ctx.web.capture_site(
+                'https://bridge.invalid/', profile='main', title='验证', message='请验证', browser='Chrome'
+            )
+            cancelled = self.ctx.web.capture_site('https://bridge.invalid/cancel', profile='main')
+
+        self.assertIsInstance(cap, SiteCapture)
+        self.assertEqual(cap.browser, 'Chrome')
+        self.assertEqual(cap.cookies[0]['name'], 'cf_clearance')
+        self.assertIsNone(cancelled)
+        self.assertEqual(seen[0][1], self.win.plugin_store.browser_dir('bridge'))
+        self.assertEqual(seen[0][3]['proxy'], 'http://127.0.0.1:7897/')
+        self.assertEqual(seen[0][3]['browser_name'], 'Chrome')
+        self.assertEqual(self.web_ui._chrome_proxy('http://127.0.0.1:7897/'), 'http://127.0.0.1:7897')
+        self.assertEqual(self.web_ui._chrome_proxy('socks://127.0.0.1:7897/'), 'socks5://127.0.0.1:7897')
 
 
 if __name__ == '__main__':

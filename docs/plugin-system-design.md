@@ -1,8 +1,8 @@
 # link-downloader Linux 插件宿主设计
 
-状态：设计稿；H0 已完成，H1 在 `feat/plugin` 上开始实现  
+状态：已实现（API v1）；H0～H4 与首个插件 Hanime v0.1.0 已完成并通过离线及集成回归  
 日期：2026-12-15  
-开发分支：`feat/plugin`（从 `linux-port` 签出；完成后合并回 `linux-port`）  
+开发分支：`feat/plugin`（从 `linux-port` 签出；验收完成后合并回 `linux-port`）  
 相关仓库：[Hanime 插件仓库](</home/harekasa/hanime-plugin>)（插件包代码、[设计](</home/harekasa/hanime-plugin/docs/design.md>)、[可行性报告](</home/harekasa/hanime-plugin/docs/feasibility-report.md>)）
 
 ## 0. 分支与仓库策略
@@ -119,13 +119,13 @@ hanime-0.1.0.zip
 ```text
 DATA/plugins/
 ├── installed.json             # 已安装记录、启用状态、版本、安装时间
-├── hanime/                    # 插件代码（只读语义）
-└── hanime/
-    └── data/                  # 插件配置、加密 Cookie
-        └── browser/           # 该插件专用浏览器配置
+└── <plugin_id>/
+    ├── code/                  # 插件解包代码（只读语义；更新时整体替换）
+    ├── data/                  # 插件配置、加密 Cookie（更新时保留）
+    └── browser/               # 该插件专用浏览器配置（更新时保留）
 ```
 
-实际实现可将已安装代码与 data 分开命名，但要求：代码目录与数据目录分离、插件之间互相不覆盖数据、浏览器配置按插件/用途隔离。
+实际实现采用 `code/`、`data/`、`browser/` 分离布局，确保插件更新时自动保留配置与浏览器验证数据，且插件间互相隔离。
 
 - 安装：设置 → 插件 → “从文件安装…”，选择 zip；校验 manifest、api_version、路径安全后复制到插件目录；
 - 新装插件默认不启用，需要用户在插件列表里启用；启用/关闭后提示重启；
@@ -165,7 +165,7 @@ def register(context):
 
 | 能力 | 说明 |
 |---|---|
-| `add_page(key, title, factory, icon=None)` | 在侧栏“插件”分组注册一个页面；`factory()` 返回 `QWidget`，页面惰性创建；key 在插件内唯一、宿主全局带插件 id 命名空间 |
+| `add_page(key, title, factory, icon=None)` | 在侧栏“插件”分组注册一个页面；`factory()` 返回 `QWidget`，页面惰性创建；key 在插件内唯一、宿主全局带插件 id 命名空间；`icon` 接受宿主内置图标名（`app/icons.py` 的 `BODIES` 键，未知值回退为 `cube`） |
 | `open_page(key)` | 让主窗口切换到该插件的页面（可选，给快捷入口用） |
 | `notify(text, kind='info')` | 复用宿主通知/提示条 |
 | `alert(title, text)` / `confirm(title, text, ...)` | 宿主风格模态确认框 |
@@ -212,14 +212,16 @@ capture = context.web.capture_site(
     browser="",                  # 可选：优先浏览器
     user_agent="",               # 可选：验证窗口与直连共用的 UA
 )
+# 返回 SiteCapture，用户取消时返回 None
 # capture.cookies: [{name, value, domain, path, expires, secure, httpOnly, ...}, ...]
 # capture.user_agent / capture.browser / capture.profile / capture.captured_at
 ```
 
-- 宿主用独立配置目录以普通窗口（不带调试端口）打开 URL，用户验证/登录后关闭；再用同一目录无界面启动读取 Cookie 和 UA；
-- profile 由插件指定，实际目录在插件数据下，不能与宿主登录配置目录混用；
-- 宿主使用与主软件相同的代理设置；传给 Chrome 的代理必须规范化（去掉结尾斜杠，避免 `ERR_NO_SUPPORTED_PROXIES`）；
-- 服务不解释站点、不保存到全局登录 Cookie 目录；插件拿到后自己加密保存；
+- 宿主用独立配置目录以普通窗口（不带调试端口）打开 URL，对话框仅提供「取消」按钮（避免提前强杀浏览器导致 Chrome 尚未落盘 Cookie）；用户验证/登录后正常关闭浏览器窗口，宿主检测到进程组退出后自动以无界面方式读取 Cookie 和 UA；
+- `capture_site` 会阻塞在宿主模态对话框中，**必须在界面线程调用**（后台线程请先通过 `context.ui.run_on_ui` 切回界面线程）；用户取消时返回 `None`；
+- profile 由插件指定，实际目录在插件 `browser/` 下，不能与宿主登录配置目录混用；
+- 宿主使用与主软件相同的代理设置；传给 Chrome 的 `--proxy-server` 会自动规范化为 `scheme://host:port`（去掉路径与结尾斜杠，并将 `socks://` 转为 `socks5://`，避免 `ERR_NO_SUPPORTED_PROXIES`）；
+- 返回的 Cookie 为该浏览器配置中的全部 Cookie，插件需自行按域名过滤并决定是否加密保存；
 - 调用方在界面线程触发时使用宿主自己的忙碌状态/对话框，不阻塞其他插件；
 - 可行性阶段已验证：无 Cookie 时直连/cloudscraper 都被 Cloudflare 挑战，人工验证后直连可用；浏览器验证窗口与直连 UA 必须一致；
 - 这个服务只解决“浏览器人工过验证 + Cookie 读取”，不承诺自动过 Cloudflare。后续如确需无界面 DOM 兜底，再作为 API v1 的增量能力加入；首版 Hanime 插件直接走 HTTP 直连。

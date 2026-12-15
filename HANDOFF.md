@@ -1,8 +1,7 @@
 # 交接文档：link-downloader 插件宿主与 Hanime 插件
 
 最后更新：2026-12-15  
-代码基线：宿主 `feat/plugin` 分支 `47c6fde`（本文件在此基线后单独提交，不改代码）  
-状态：**宿主插件基础设施已完成并通过现有测试；Hanime 插件本体尚未开始。整个目标未完成。**
+状态：**宿主插件系统（含关键路径 GUI 桥接测试）与独立 Hanime 插件包 v0.1.0（核心解析/客户端/提取器/PySide6 UI/vendored bs4/zip 打包与宿主集成测试）均已实现并通过全部离线回归；剩余实机 GUI 人工 Cloudflare 验证与真实下载烟测，验收后再将 `feat/plugin` 合并回 `linux-port`。**
 
 这份文档是交接用的工作记录：目标、当前实现、代码位置、重要设计决定、测试结果、已知缺口和继续顺序。发布/用户文档另见 `docs/plugin-system-design.md` 和插件仓库的 `docs/`。
 
@@ -227,17 +226,22 @@ capture = context.web.capture_site(
 - 浏览器暂选 `browser.find_browser(browser)`；网站验证是阻塞模态框。`SiteCapture` 在取消时为 `None`，虽然 `WebService.capture_site` 的注解写的是 `SiteCapture`，插件应处理 None。
 - 浏览器正常关闭后进程组消失的检测在 Chrome 146 上已验证；Edge/Brave 等其他 Chromium 尚未逐一验证。
 
-## 4. Hanime 插件仓库（尚未实现代码）
+## 4. Hanime 插件仓库（已实现 v0.1.0）
 
-当前只有：
+仓库路径：`/home/harekasa/hanime-plugin`（`main` 分支，独立于宿主仓库）。
 
-- `README.md`：项目和仓库关系，但状态行仍写“宿主 API 正在实现”，应以本文为准。
-- `docs/design.md`：目标、范围、站点解析规则、设计决定和双线里程碑。
-- `docs/feasibility-report.md`：第 0 阶段可行性测试结果。
-- `tools/hanime_feasibility.py`：人工过 Cloudflare、读 Cookie、直连验证链路的诊断脚本。
-- `NOTICE.md`、`LICENSE`、`.gitignore`。
+已实现内容：
 
-已确认的站点事实（细节见可行性报告）：
+- `plugin.json`：`id=hanime`、`version=0.1.0`、`api_version=1`、`min_host_version=2.8.1`、`adult=true`、`entry=hanime_plugin:register`。
+- `src/hanime_plugin/parse.py`：纯 HTML 解析，覆盖首页横幅/分类行/类型入口、旧卡片与新卡片（`.home-rows-videos-wrapper > a[href*="/watch"]`）双搜索布局、分页、无 `<h1>` 的详情主标题 `h3.video-details-wrapper#shareBtn-title` 及 `<title>`/`og:title` 回退、`.video-tags-wrapper` 标签范围、`<source size>` 按整数高度降序排序、广告过滤、Cloudflare 挑战/无结果/站点改版错误区分。
+- `src/hanime_plugin/client.py`：`HanimeClient`（`curl_cffi`），按捕获 UA 主版本自动选 `chromeN` 指纹、显式 `Sec-Ch-Ua-Platform`、读取 `context.network.proxy`（为空时自动跟随环境/系统代理并规范化 `socks://` → `socks5://`）、`context.web.capture_site` 人工验证、`context.storage.save_secret/load_secret` 加密保存（仅保留 `hanime1.me` 相关 Cookie）、内存 TTL 缓存与有界缩略图内存缓存、错误日志脱敏。
+- `src/hanime_plugin/extractor.py`：`HanimeIE`（`yt-dlp` `InfoExtractor`），在 `register(context)` 注册为平台 `Hanime`，粘贴或由插件页发起 `hanime1.me/watch?v=...` 可直接进入宿主原生解析卡片与 `prefer_height` 选档。
+- `src/hanime_plugin/ui.py`：`HanimePage`（PySide6），支持 18+ 首次确认、未验证/挑战失效引导、首页/搜索（含翻页）/详情视图、外部观看（`open_external`）、一键下载与加入解析（`tasks.add_url`）、全后台请求 + `run_on_ui` + 代次防竞态、宿主浅色/深色/OLED 主题同步。
+- `vendor/`：附带纯 Python `beautifulsoup4` 4.15.0、`soupsieve` 4.1.5、`typing_extensions` 4.16.0 及 `vendor/LICENSES/`，宿主不依赖 bs4。
+- `build.py`：打包生成 `dist/hanime-0.1.0.zip`（约 239 KB，不含缓存与测试文件）。
+- `tests/`：`test_core.py`（11 用例）、`test_ui.py`（3 用例）、`test_host_integration.py`（zip 打包→宿主安装→默认禁用→启用加载→原生解析卡片 `prefer_height=720`→禁用重启全生命周期）。
+
+保留的原站点事实参考（细节见 `docs/feasibility-report.md`）：
 
 - Hanime 站点为 `hanime1.me`；无 Cookie 时 cloudscraper、curl_cffi、无头 Chrome 都会遇到 Cloudflare 挑战。
 - 人工在独立 Chrome 窗口完成 Cloudflare 后，保存 Cookie、匹配 UA、同代理的 curl_cffi 可以访问首页/搜索/详情。
@@ -267,16 +271,20 @@ capture = context.web.capture_site(
 
 所有命令都用宿主仓库的 `.venv/bin/python`；测试使用临时数据目录，不触碰用户目录。最后一次代码基线是 `47c6fde`，与本文提交只差本文件。
 
-### 5.1 自动测试和启动烟测
+### 5.1 自动测试和启动烟测（最新回归：2026-12-15）
 
 | 命令 | 结果 |
 |---|---|
 | `.venv/bin/python -m compileall -q app tools main.py` | 退出码 0 |
-| `.venv/bin/python tools/test_plugins_offline.py` | 7 个测试通过（0.216s）。包含 manifest、zip 安装/更新、安全路径、加载回滚、存储、提取器 registry、宿主服务；日志里会出现一条预期中的 `插件 broken 加载失败…boom` |
-| `.venv/bin/python tools/test_core_offline.py` | 261 个测试通过，17 个跳过（107.682s） |
-| `.venv/bin/python tools/test_app_update.py` | 44 个测试通过（26.012s）；末尾有未关闭 socket 的 `ResourceWarning`，测试通过 |
-| `XDG_DATA_HOME="$tmp" APPDATA="$tmp" .venv/bin/python main.py --selftest "$tmp/out"` | 退出码 0；输出写入 `$tmp/out`，内容：`ffmpeg: /usr/bin`、`js runtimes: {'node': {}}`、`browser: Edge ok, 0 cookies`、`secure store: ok`、`yt-dlp: 2026.12.12` |
-| `XDG_DATA_HOME="$tmp/data" XDG_CONFIG_HOME="$tmp/config" XDG_RUNTIME_DIR="$tmp/run" APPDATA="$tmp/appdata" QT_QPA_PLATFORM=offscreen timeout 12 .venv/bin/python main.py` | 退出码 124（timeout 预期）；stdout/stderr 为空；`app.log` 只有「全局快捷键 Ctrl+Alt+D 只在 Windows 上生效，这里跳过」 |
+| `.venv/bin/python tools/test_plugins_offline.py -v` | 10 个测试通过（含 `MainWindow` 桥接测试：`add_url`、`prefer_height` 覆盖仅音频预设与回退最高档、`auto_download`、`capture_site` 透传与取消返回 `None`、`_chrome_proxy` 规范化） |
+| `.venv/bin/python tools/test_core_offline.py` | 261 个测试通过，17 个跳过（98.8s） |
+| `.venv/bin/python tools/test_app_update.py` | 44 个测试通过（26.0s） |
+| `XDG_DATA_HOME="$tmp" APPDATA="$tmp" .venv/bin/python main.py --selftest "$tmp/out"` | 退出码 0；ffmpeg / node / browser / secure store / yt-dlp 均正常 |
+| `QT_QPA_PLATFORM=offscreen timeout 8 .venv/bin/python main.py` | 退出码 124（预期），stdout/stderr 为空 |
+| `.venv/bin/python /home/harekasa/hanime-plugin/tests/test_core.py -v` | 11 个测试通过（0.079s） |
+| `.venv/bin/python /home/harekasa/hanime-plugin/tests/test_ui.py -v` | 3 个测试通过（0.230s） |
+| `.venv/bin/python /home/harekasa/hanime-plugin/tests/test_host_integration.py -v` | 1 个完整 zip 打包→安装→启用→原生解析卡片→禁用集成测试通过（0.328s） |
+| `grep -ri hanime app tools`（宿主仓库） | 无匹配；`requirements-linux.txt` 不含 bs4 |
 
 `--selftest` 的结果写入文件而不是标准输出。测试期间 `.venv` 里额外装过 bs4 供可行性脚本使用，但 `requirements-linux.txt` 没有它；不要把 bs4 加进宿主依赖。
 
@@ -379,4 +387,4 @@ DONE
 
 ## 9. 一句话交接
 
-宿主插件运行时、设置页、侧栏页面接入、原生解析卡片入口和网站验证/Cookie 捕获 API 已经落地并验证；接下来主要是把 Hanime 插件从文档变成真正的独立插件包，并在真实站点上完成联调、打包和回归。宿主侧不要再加入站点专用代码。
+宿主插件基础设施与独立的 Hanime 插件包 v0.1.0（含打包 `dist/hanime-0.1.0.zip` 与全量离线/集成测试）已全部完成并回归通过；下一步由用户在真实桌面环境安装 zip、人工通过一次 Cloudflare 验证并完成浏览/外部播放/下载实机验收，删除临时 `/tmp/hanime-feas-profile`，确认无误后把 `feat/plugin` 合并回 `linux-port`。
