@@ -63,7 +63,7 @@ class PluginVerifyActivity : ComponentActivity() {
     private var delivered = false
     private var web: WebView? = null
     private var canGoBack by mutableStateOf(false)
-    private var progress by mutableIntStateOf(0)
+    private var loadProgress by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -100,9 +100,9 @@ class PluginVerifyActivity : ComponentActivity() {
                             }
                         }
                     }
-                    if (progress in 1..99) {
+                    if (loadProgress in 1..99) {
                         LinearProgressIndicator(
-                            progress = { progress / 100f },
+                            progress = { loadProgress / 100f },
                             modifier = Modifier.fillMaxWidth().height(2.dp),
                             color = P.brand,
                             trackColor = P.border,
@@ -149,7 +149,7 @@ class PluginVerifyActivity : ComponentActivity() {
                     }
                     webChromeClient = object : WebChromeClient() {
                         override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                            progress = newProgress
+                            loadProgress = newProgress
                         }
                     }
                     web = this
