@@ -1335,6 +1335,17 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if not n:
             self.notify('这个链接已经在解析结果里了')
 
+    def plugin_add_urls(self, plugin_id, urls, *, prefer_height=None, auto_download=False):
+        clean = [u.strip() for u in (urls or ()) if isinstance(u, str) and u.strip()]
+        if not clean:
+            return 0
+        n = self._submit_urls(clean, auto_download=bool(auto_download), prefer_height=prefer_height)
+        if not n:
+            self.notify('这些链接已经在解析结果里了')
+        elif n < len(clean):
+            self.notify(f'已加入 {n} 个链接，跳过 {len(clean) - n} 个重复链接')
+        return n
+
     # ------------------------------------------------------------ 后退 / 前进（鼠标侧键、Alt+← / Alt+→）
     def _nav_state(self):
         """现在看的是哪一页（历史记录页还要记住看的是哪个分区、哪一类）"""

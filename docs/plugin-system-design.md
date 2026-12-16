@@ -182,9 +182,10 @@ context.extractors.register(factory, platform_name=None) -> extractor_key
 
 ```python
 context.tasks.add_url(url, prefer_height=None, auto_download=False)
+added = context.tasks.add_urls(urls, prefer_height=None, auto_download=False)  # -> int
 ```
 
-- 把 `url` 作为新的解析卡片加入宿主首页，切到解析页并开始解析。
+- 把 `url`（或批量 `urls`）作为新的解析卡片加入宿主首页，切到解析页并开始解析。`add_urls` 一次批量提交并保持顺序，跳过已在列表中的重复链接，返回实际新增数量。
 - `prefer_height` 是期望的视频高度（如 `720`、`1080`）。解析完成后，宿主在清晰度下拉框中选精确匹配的视频档；找不到时选择最高视频档。它不受宿主「全部仅音频」预设的过滤限制。
 - `auto_download=True` 时，解析成功且选档后直接进入宿主原生下载流程；`False` 时只生成结果卡片。
 - 如果该 URL 已在解析结果里（且不是错误状态），宿主跳过并提示；不会重复建卡。

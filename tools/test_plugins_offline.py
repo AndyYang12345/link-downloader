@@ -366,6 +366,23 @@ class PluginGuiBridgeTest(unittest.TestCase):
         self.assertEqual(submitted_again, [])
         self.assertEqual(len(self.win.rows), 1)
 
+    def test_plugin_add_urls_batch_submission(self):
+        urls = ['https://bridge.invalid/v/301', 'https://bridge.invalid/v/302', 'https://bridge.invalid/v/301']
+        submitted = []
+        self.win.parser.submit = lambda u, on_ok, on_err, on_exp, **kw: submitted.append((u, on_ok))
+        added = self.ctx.tasks.add_urls(urls, prefer_height=720, auto_download=False)
+        self.app.processEvents()
+        self.assertEqual(added, 2)
+        self.assertEqual([u for u, _ in submitted], ['https://bridge.invalid/v/301', 'https://bridge.invalid/v/302'])
+        for u, on_ok in submitted:
+            on_ok(u, self._make_parsed_video(u))
+        self.app.processEvents()
+        for u in ('https://bridge.invalid/v/301', 'https://bridge.invalid/v/302'):
+            row = next(r for r in self.win.rows.values() if r.url == u)
+            self.assertEqual(row.combo.currentData().res, 720)
+        # 全部重复时返回 0
+        self.assertEqual(self.ctx.tasks.add_urls(['https://bridge.invalid/v/301']), 0)
+
     def test_prefer_height_overrides_audio_preset_and_falls_back_to_highest(self):
         self.win.settings.preset = 'audio'
         url1 = 'https://bridge.invalid/v/200'

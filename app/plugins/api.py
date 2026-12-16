@@ -110,6 +110,18 @@ class TaskService(_HostService):
         self._call('plugin_add_url', self._owner, url,
                    prefer_height=prefer_height, auto_download=auto_download)
 
+    def add_urls(self, urls: list[str] | tuple[str, ...], *, prefer_height: int | None = None,
+                 auto_download: bool = False) -> int:
+        clean = [str(u).strip() for u in (urls or ()) if isinstance(u, str) and u.strip()]
+        if not clean:
+            return 0
+        if callable(getattr(self._host, 'plugin_add_urls', None)):
+            return int(self._call('plugin_add_urls', self._owner, clean,
+                                  prefer_height=prefer_height, auto_download=auto_download) or 0)
+        for u in clean:
+            self.add_url(u, prefer_height=prefer_height, auto_download=auto_download)
+        return len(clean)
+
 
 class WebService(_HostService):
     def capture_site(self, url: str, *, profile: str = 'main', title: str = '',
