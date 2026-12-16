@@ -259,6 +259,7 @@ class ResultRow:
         self.pick = None             # 图文帖：只下其中几张（第几张的元组）；None = 全部
         self.auto_download = False   # 从选集加入：解析完自动下载
         self.prefer_height = None    # 插件添加链接时指定的清晰度高度
+        self.subfolder = ''          # 插件可选指定的相对下载子目录（安全过滤后位于 download_dir 下）
         self.from_collection = False
         self.collection = None       # 列表卡片（state='list'：B站 主页 / 收藏夹 / 播放列表）：选集窗口的内容
 
@@ -1330,16 +1331,59 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                             profile=profile, title=title, message=message, browser_name=browser,
                             user_agent=user_agent, proxy=self.settings.proxy)
 
-    def plugin_add_url(self, plugin_id, url, *, prefer_height=None, auto_download=False):
-        n = self._submit_urls([url], auto_download=bool(auto_download), prefer_height=prefer_height)
+    def plugin_download_dir(self):
+        return self.settings.download_dir
+
+    @staticmethod
+    def _safe_subfolder(raw):
+        """清洗插件传入的相对子目录：拒绝绝对路径、.. 越界和非法文件名字符。"""
+        if not isinstance(raw, str):
+            return ''
+        text = raw.strip().replace('\\', '/')
+        if not text or text.startswith('/'):
+            return ''
+        parts = []
+        for seg in text.split('/'):
+            seg = seg.strip()
+            if not seg or seg == '.':
+                continue
+            if seg == '..' or ':' in seg:
+                return ''
+            clean = ''.join('_' if ch in '<>:"|?*' or ord(ch) < 32 else ch for ch in seg).strip(' .')
+            if not clean or clean in ('.', '..'):
+                return ''
+            parts.append(clean[:80])
+            if len(parts) >= 3:
+                break
+        return os.path.join(*parts) if parts else ''
+
+    def _row_download_dir(self, row):
+        base = self.settings.download_dir
+        sub = row.subfolder or (
+            self._safe_subfolder((row.video.info or {}).get('vd_subfolder'))
+            if row.video and isinstance(row.video.info, dict) else ''
+        )
+        if not sub:
+            return base
+        dest = os.path.join(base, sub)
+        try:
+            os.makedirs(dest, exist_ok=True)
+        except OSError:
+            return base
+        return dest
+
+    def plugin_add_url(self, plugin_id, url, *, prefer_height=None, auto_download=False, subfolder=None):
+        n = self._submit_urls([url], auto_download=bool(auto_download), prefer_height=prefer_height,
+                              subfolder=subfolder)
         if not n:
             self.notify('这个链接已经在解析结果里了')
 
-    def plugin_add_urls(self, plugin_id, urls, *, prefer_height=None, auto_download=False):
+    def plugin_add_urls(self, plugin_id, urls, *, prefer_height=None, auto_download=False, subfolder=None):
         clean = [u.strip() for u in (urls or ()) if isinstance(u, str) and u.strip()]
         if not clean:
             return 0
-        n = self._submit_urls(clean, auto_download=bool(auto_download), prefer_height=prefer_height)
+        n = self._submit_urls(clean, auto_download=bool(auto_download), prefer_height=prefer_height,
+                              subfolder=subfolder)
         if not n:
             self.notify('这些链接已经在解析结果里了')
         elif n < len(clean):
@@ -2505,12 +2549,14 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self.composer.clear()
         self._notify_submitted(res)
 
-    def _submit_urls(self, urls, force=False, auto_download=False, from_collection=False, prefer_height=None):
+    def _submit_urls(self, urls, force=False, auto_download=False, from_collection=False,
+                     prefer_height=None, subfolder=None):
         if self.fresh and urls:
             # 点过「解析新链接」：这是新的一批，清掉之前的解析结果（正在进行的下载不受影响）
             self._clear_results()
             self.fresh = False
         existing = {r.url for r in self.rows.values() if r.state != 'error'}
+        safe_sub = self._safe_subfolder(subfolder)
         added = 0
         for url in urls:
             if not force and url in existing:
@@ -2521,6 +2567,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             row = self.rows[token]
             row.auto_download, row.from_collection = auto_download, from_collection
             row.prefer_height = prefer_height
+            row.subfolder = safe_sub
             self._start_parse(token)
             added += 1
         if added:
@@ -3202,7 +3249,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             if again is None:
                 return False
             overwrite = again
-        task = core.DownloadTask(row.video, option, self.settings.download_dir, save_cover=self.settings.save_cover)
+        task = core.DownloadTask(row.video, option, self._row_download_dir(row), save_cover=self.settings.save_cover)
         task.cloud = self.cloud_wanted()
         task.overwrite = overwrite
         task.save_subs = self.settings.save_subs
@@ -3241,7 +3288,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             dlg.set_quality(row.combo.currentIndex())
         if not dlg.exec():
             return
-        task = core.DownloadTask(row.video, dlg.option, self.settings.download_dir, save_cover=self.settings.save_cover)
+        task = core.DownloadTask(row.video, dlg.option, self._row_download_dir(row), save_cover=self.settings.save_cover)
         task.cloud = self.cloud_wanted()
         task.section, task.precise = dlg.section, dlg.precise
         task.save_subs = False

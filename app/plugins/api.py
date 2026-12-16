@@ -106,20 +106,30 @@ class UiService(_HostService):
 
 
 class TaskService(_HostService):
-    def add_url(self, url: str, *, prefer_height: int | None = None, auto_download: bool = False) -> None:
-        self._call('plugin_add_url', self._owner, url,
-                   prefer_height=prefer_height, auto_download=auto_download)
+    @property
+    def download_dir(self) -> str:
+        value = self._call('plugin_download_dir', required=False, default='')
+        return str(value or '')
+
+    def add_url(self, url: str, *, prefer_height: int | None = None, auto_download: bool = False,
+                subfolder: str | None = None) -> None:
+        kwargs: dict[str, Any] = {'prefer_height': prefer_height, 'auto_download': auto_download}
+        if subfolder is not None:
+            kwargs['subfolder'] = subfolder
+        self._call('plugin_add_url', self._owner, url, **kwargs)
 
     def add_urls(self, urls: list[str] | tuple[str, ...], *, prefer_height: int | None = None,
-                 auto_download: bool = False) -> int:
+                 auto_download: bool = False, subfolder: str | None = None) -> int:
         clean = [str(u).strip() for u in (urls or ()) if isinstance(u, str) and u.strip()]
         if not clean:
             return 0
+        kwargs: dict[str, Any] = {'prefer_height': prefer_height, 'auto_download': auto_download}
+        if subfolder is not None:
+            kwargs['subfolder'] = subfolder
         if callable(getattr(self._host, 'plugin_add_urls', None)):
-            return int(self._call('plugin_add_urls', self._owner, clean,
-                                  prefer_height=prefer_height, auto_download=auto_download) or 0)
+            return int(self._call('plugin_add_urls', self._owner, clean, **kwargs) or 0)
         for u in clean:
-            self.add_url(u, prefer_height=prefer_height, auto_download=auto_download)
+            self.add_url(u, prefer_height=prefer_height, auto_download=auto_download, subfolder=subfolder)
         return len(clean)
 
 

@@ -181,11 +181,13 @@ context.extractors.register(factory, platform_name=None) -> extractor_key
 ### 5.3 原生任务：`context.tasks`
 
 ```python
-context.tasks.add_url(url, prefer_height=None, auto_download=False)
-added = context.tasks.add_urls(urls, prefer_height=None, auto_download=False)  # -> int
+context.tasks.download_dir                                                    # -> str（宿主当前下载根目录）
+context.tasks.add_url(url, prefer_height=None, auto_download=False, subfolder=None)
+added = context.tasks.add_urls(urls, prefer_height=None, auto_download=False, subfolder=None)  # -> int
 ```
 
 - 把 `url`（或批量 `urls`）作为新的解析卡片加入宿主首页，切到解析页并开始解析。`add_urls` 一次批量提交并保持顺序，跳过已在列表中的重复链接，返回实际新增数量。
+- `subfolder`（可选）指定宿主下载根目录下的相对子目录（如 `'my-plugin'` 或 `'my-plugin/收藏'`，自动过滤 `..` 和绝对路径）；提取器也可在返回的 yt-dlp `info` 字典中设置 `'vd_subfolder'`，使直接粘贴链接也能按插件独立子目录存放。
 - `prefer_height` 是期望的视频高度（如 `720`、`1080`）。解析完成后，宿主在清晰度下拉框中选精确匹配的视频档；找不到时选择最高视频档。它不受宿主「全部仅音频」预设的过滤限制。
 - `auto_download=True` 时，解析成功且选档后直接进入宿主原生下载流程；`False` 时只生成结果卡片。
 - 如果该 URL 已在解析结果里（且不是错误状态），宿主跳过并提示；不会重复建卡。

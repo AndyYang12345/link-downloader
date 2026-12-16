@@ -383,6 +383,38 @@ class PluginGuiBridgeTest(unittest.TestCase):
         # 全部重复时返回 0
         self.assertEqual(self.ctx.tasks.add_urls(['https://bridge.invalid/v/301']), 0)
 
+    def test_plugin_download_subfolder_and_safety(self):
+        self.win.settings.download_dir = str(self.tmp / 'dl')
+        self.assertEqual(self.ctx.tasks.download_dir, str(self.tmp / 'dl'))
+
+        # 显式 subfolder 与路径越界过滤
+        self.assertEqual(self.gui.MainWindow._safe_subfolder('demo/fav'), os.path.join('demo', 'fav'))
+        self.assertEqual(self.gui.MainWindow._safe_subfolder('../escape'), '')
+        self.assertEqual(self.gui.MainWindow._safe_subfolder('/abs/path'), '')
+        self.assertEqual(self.gui.MainWindow._safe_subfolder('C:/win'), '')
+
+        url = 'https://bridge.invalid/v/401'
+        submitted = []
+        self.win.parser.submit = lambda u, on_ok, on_err, on_exp, **kw: submitted.append((u, on_ok))
+        self.ctx.tasks.add_url(url, prefer_height=720, auto_download=False, subfolder='demo/sub')
+        self.app.processEvents()
+        submitted[0][1](url, self._make_parsed_video(url))
+        self.app.processEvents()
+        row = next(r for r in self.win.rows.values() if r.url == url)
+        dest = self.win._row_download_dir(row)
+        self.assertEqual(dest, os.path.join(str(self.tmp / 'dl'), 'demo', 'sub'))
+        self.assertTrue(Path(dest).is_dir())
+
+        # 提取器返回的 vd_subfolder 自动生效（例如用户直接粘贴链接）
+        url2 = 'https://bridge.invalid/v/402'
+        v2 = self._make_parsed_video(url2)
+        v2.info['vd_subfolder'] = 'demo-auto'
+        self.win.parser.submit = lambda u, on_ok, on_err, on_exp, **kw: on_ok(u, v2)
+        self.ctx.tasks.add_url(url2, auto_download=False)
+        self.app.processEvents()
+        row2 = next(r for r in self.win.rows.values() if r.url == url2)
+        self.assertEqual(self.win._row_download_dir(row2), os.path.join(str(self.tmp / 'dl'), 'demo-auto'))
+
     def test_prefer_height_overrides_audio_preset_and_falls_back_to_highest(self):
         self.win.settings.preset = 'audio'
         url1 = 'https://bridge.invalid/v/200'
