@@ -469,5 +469,143 @@ class PluginGuiBridgeTest(unittest.TestCase):
         self.assertEqual(self.web_ui._chrome_proxy('socks://127.0.0.1:7897/'), 'socks5://127.0.0.1:7897')
 
 
+class MobilePluginBridgeTest(unittest.TestCase):
+    """验证跨移动端（Android / 鸿蒙）通用的 JSON 插件桥接层（零 Qt 依赖）。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='vd-mobile-plugin-test-'))
+        registry.reset()
+        from app.plugins import mobile_bridge
+        self.mb = mobile_bridge
+        self.mb.reset_for_tests()
+
+    def tearDown(self):
+        import shutil
+        self.mb.reset_for_tests()
+        registry.reset()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_mobile_install_load_media_source_and_web_fetch(self):
+        import base64
+        import types
+
+        plugin_code = """
+class VerificationRequiredError(RuntimeError):
+    pass
+
+class DemoProvider:
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.verified = False
+
+    def status(self):
+        return {'verified': self.verified, 'platform': self.ctx.platform, 'can_fetch': self.ctx.web.supports_fetch}
+
+    def verify(self):
+        cap = self.ctx.web.capture_site('https://m.invalid/', title='验证', message='请完成验证')
+        if cap is None:
+            return {'verified': False, 'cancelled': True}
+        self.verified = True
+        return {'verified': True, 'cookies': len(cap.cookies), 'ua': cap.user_agent}
+
+    def home(self, force=False):
+        if not self.verified:
+            raise VerificationRequiredError('需要先完成验证')
+        resp = self.ctx.web.fetch('https://m.invalid/home', headers={'Referer': 'https://m.invalid/'})
+        return {'status': resp.status, 'html': resp.text, 'force': force}
+
+    def image(self, url):
+        resp = self.ctx.web.fetch(url, binary=True)
+        return resp.content
+
+    def download(self, items, prefer_height=None, subfolder=None, auto_download=True):
+        urls = [it['url'] for it in items]
+        n = self.ctx.tasks.add_urls(urls, prefer_height=prefer_height, auto_download=auto_download, subfolder=subfolder)
+        return {'submitted': n}
+
+def register(ctx):
+    ctx.ui.register_media_source('main', '移动演示', DemoProvider(ctx), icon='globe', adult=True)
+"""
+        z = _make_zip(self.tmp, 'mob-demo', 'mob_demo', code=plugin_code, version='1.0.0')
+
+        captured_downloads = []
+
+        native = types.SimpleNamespace(
+            capture_site=lambda pid, url, title, msg, profile: json.dumps({
+                'cancelled': False,
+                'cookies': [{'name': 'cf_clearance', 'value': 'ok', 'domain': '.m.invalid'}],
+                'user_agent': 'AndroidWebView/136',
+                'browser': 'AndroidWebView',
+            }),
+            web_fetch=lambda pid, url, method, headers_json, timeout_ms, binary: json.dumps(
+                {'status': 200, 'url': url, 'body_b64': base64.b64encode(b'\x89PNG').decode('ascii')}
+                if binary else
+                {'status': 200, 'url': url, 'text': '<html>ok</html>', 'user_agent': 'AndroidWebView/136'}
+            ),
+            add_urls=lambda pid, urls_json, prefer_height, auto_download, subfolder: (
+                captured_downloads.append((pid, json.loads(urls_json), prefer_height, auto_download, subfolder))
+                or len(json.loads(urls_json))
+            ),
+            download_dir=lambda: '下载/链接解析下载器',
+            notify=lambda pid, text, kind: None,
+            open_external=lambda pid, url: None,
+        )
+
+        data_dir = self.tmp / 'data'
+        self.mb.init(data_dir, native, platform='android')
+        res = json.loads(self.mb.install_zip_json(str(z)))
+        self.assertTrue(res['ok'])
+        self.assertFalse(res['plugin']['enabled'])
+
+        en = json.loads(self.mb.set_enabled_json('mob-demo', True))
+        self.assertTrue(en['ok'])
+        self.assertTrue(en['restart_required'])
+
+        # 模拟重启后重新 init
+        self.mb.reset_for_tests()
+        self.mb.init(data_dir, native, platform='android')
+
+        listing = json.loads(self.mb.list_plugins_json())
+        self.assertEqual(len(listing['plugins']), 1)
+        self.assertTrue(listing['plugins'][0]['loaded'])
+        self.assertTrue(listing['plugins'][0]['has_media_source'])
+
+        sources = json.loads(self.mb.media_sources_json())
+        self.assertEqual(len(sources['sources']), 1)
+        self.assertEqual(sources['sources'][0]['plugin_id'], 'mob-demo')
+        self.assertTrue(sources['sources'][0]['adult'])
+
+        # 未验证时 home 返回 verification_required 错误码
+        r_unverified = json.loads(self.mb.media_call_json('mob-demo', 'main', 'home', '{}'))
+        self.assertFalse(r_unverified['ok'])
+        self.assertEqual(r_unverified['code'], 'verification_required')
+
+        # 触发验证并再次请求 home + 图片 + 批量下载（带子目录）
+        r_ver = json.loads(self.mb.media_call_json('mob-demo', 'main', 'verify', '{}'))
+        self.assertTrue(r_ver['ok'])
+        self.assertTrue(r_ver['data']['verified'])
+
+        r_home = json.loads(self.mb.media_call_json('mob-demo', 'main', 'home', json.dumps({'force': True})))
+        self.assertTrue(r_home['ok'])
+        self.assertEqual(r_home['data']['html'], '<html>ok</html>')
+
+        img = self.mb.media_image_bytes('mob-demo', 'main', 'https://m.invalid/c.png')
+        self.assertEqual(img, b'\x89PNG')
+
+        r_dl = json.loads(self.mb.media_call_json('mob-demo', 'main', 'download', json.dumps({
+            'items': [{'url': 'https://m.invalid/v/1'}, {'url': 'https://m.invalid/v/2'}],
+            'prefer_height': 720,
+            'subfolder': 'demo/sub',
+        })))
+        self.assertTrue(r_dl['ok'])
+        self.assertEqual(r_dl['data']['submitted'], 2)
+        self.assertEqual(captured_downloads[0], ('mob-demo', ['https://m.invalid/v/1', 'https://m.invalid/v/2'], 720, True, 'demo/sub'))
+
+        # 子目录安全清洗
+        self.assertEqual(self.mb.safe_subfolder('a/b'), 'a/b')
+        self.assertEqual(self.mb.safe_subfolder('../bad'), '')
+        self.assertEqual(self.mb.safe_subfolder('/abs'), '')
+
+
 if __name__ == '__main__':
     unittest.main()

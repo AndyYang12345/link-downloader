@@ -11,19 +11,19 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.videodl.app"
+        applicationId = "com.videodl.plugin"      // 与原作者 com.videodl.app 共存，避免签名冲突
         minSdk = 29                 // Android 10+：可以免权限写入「下载」文件夹
         targetSdk = 36
-        versionCode = 21
-        versionName = "2.8.1"
+        versionCode = 22
+        versionName = "2.8.1-plugin.4"
         ndk {
             abiFilters += listOf("arm64-v8a")     // 手机基本都是 arm64，只打这一种，安装包小一半
         }
     }
 
-    // 正式签名：密钥放在项目外层的「签名密钥」文件夹（不在 android 工程里，免得打包源码时带出去）。
-    // 以后所有版本都必须用同一个密钥签名，朋友手机上才能直接覆盖升级。
+    // 正式签名：优先读取本地「签名密钥/keystore.properties」，其次读取 CI 环境变量，都没有则回退到 debug 签名以便个人构建直接安装。
     val keyProps = rootProject.file("../签名密钥/keystore.properties")
+    val envKeystore = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() && File(it).exists() }
     signingConfigs {
         if (keyProps.exists()) {
             create("release") {
@@ -32,8 +32,15 @@ android {
                 storePassword = p.getProperty("storePassword")
                 keyAlias = p.getProperty("keyAlias")
                 keyPassword = p.getProperty("keyPassword")
-                // minSdk >= 24 时 Gradle 默认只签 v2，2.7.1 起 v1 也签上。手机说「缺少开发者证书」「没有签名文件」
-                // 和签名方式没有关系，是安装包下坏了（改坏一个字节就会报），所以更新改成在软件里下载并核对（AppUpdate.kt）
+                enableV1Signing = true
+                enableV2Signing = true
+            }
+        } else if (envKeystore != null) {
+            create("release") {
+                storeFile = File(envKeystore)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
                 enableV1Signing = true
                 enableV2Signing = true
             }
@@ -43,7 +50,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false      // Python 端按名字回调 Kotlin 方法，混淆会改名导致下载失败
-            signingConfig = signingConfigs.findByName("release")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
     compileOptions {
@@ -102,6 +109,9 @@ val syncPythonCore = tasks.register<Sync>("syncPythonCore") {
         include("__init__.py", "core.py", "extractors.py", "collection.py", "bilibili.py", "danmaku.py", "config.py", "explain.py", "login_check.py",
             "history.py", "details.py", "fastdl.py", "fastfd.py", "fragfix.py", "clip.py", "bili_lists.py", "core_update.py", "app_update.py", "gdrive.py", "cloud_guide.py", "secure_store.py", "runtime_update.py",
             "page_sniff.py", "sniffer.py", "browser.py", "motion_photo.py", "comments.py", "comment_page.py", "help_guide.py",
+            "plugins/__init__.py", "plugins/manifest.py", "plugins/store.py", "plugins/loader.py",
+            "plugins/registry.py", "plugins/storage.py", "plugins/api.py", "plugins/manager.py",
+            "plugins/mobile_bridge.py",
             "fonts/VDSans-Regular.ttf", "fonts/VDSans-SemiBold.ttf", "fonts/VDSerif-Regular.ttf", "fonts/VDSerif-SemiBold.ttf",
             "fonts/OFL.txt")       // 评论存档网页里嵌的英文字体（SIL OFL）
     }
@@ -160,11 +170,16 @@ dependencies {
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.6.3")
     // 扫网盘分享二维码：ZXing 解码（纯 Java，不依赖谷歌服务）；相机用系统的 Camera2（CameraX 会让安装包大 6 MB）
     implementation("com.google.zxing:core:3.5.4")
-    // 弹幕版：用手机硬件编码器把弹幕画进视频（谷歌官方 Media3）
+    // 弹幕版与内置播放器（谷歌官方 Media3）
     val media3 = "1.11.1"
     implementation("androidx.media3:media3-transformer:$media3")
     implementation("androidx.media3:media3-effect:$media3")
     implementation("androidx.media3:media3-common:$media3")
+    implementation("androidx.media3:media3-exoplayer:$media3")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3")
+    implementation("androidx.media3:media3-datasource-okhttp:$media3")
+    implementation("androidx.media3:media3-ui:$media3")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // 后台打开网页找视频（PageFetcher.watch）：让网页组件静音、在播放器的框架里也能自动播放
     implementation("androidx.webkit:webkit:1.14.0")
     // YouTube 的 JS 验证：借用系统 WebView 的 V8 引擎（手机上没有 Node.js）

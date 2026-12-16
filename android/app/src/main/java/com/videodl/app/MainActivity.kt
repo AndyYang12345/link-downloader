@@ -256,12 +256,14 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
             },
         ) {
             Box(Modifier.fillMaxSize().background(P.bg)) {
-                when (page) {
-                    "tasks" -> TasksScreen(vm) { page = "home" }
-                    "history" -> HistoryScreen(vm, { page = "home" }, goHome)
-                    "search" -> SearchScreen(vm, { page = "home" }, openSection, goHome)
-                    "settings" -> SettingsScreen(vm, chooseAvatar) { page = "home" }
-                    "help" -> HelpScreen(vm) { page = "home" }
+                val activeSource = if (page.startsWith("plugin:")) vm.mediaSources.firstOrNull { it.routeKey == page } else null
+                when {
+                    activeSource != null -> PluginMediaScreen(vm, activeSource) { page = "home" }
+                    page == "tasks" -> TasksScreen(vm) { page = "home" }
+                    page == "history" -> HistoryScreen(vm, { page = "home" }, goHome)
+                    page == "search" -> SearchScreen(vm, { page = "home" }, openSection, goHome)
+                    page == "settings" -> SettingsScreen(vm, chooseAvatar) { page = "home" }
+                    page == "help" -> HelpScreen(vm) { page = "home" }
                     else -> HomeScreen(vm, focus, openDrawer = { scope.launch { drawer.open() } }, goTasks = { go("tasks") })
                 }
                 Box(Modifier.navigationBarsPadding().imePadding()) {
@@ -333,6 +335,23 @@ private fun Drawer(vm: MainViewModel, page: String, onNavigate: (String) -> Unit
                     DrawerItem(LineIcons.Settings, "设置", page == "settings") { onNavigate("settings") }
                     DrawerItem(LineIcons.Help, "新手帮助", page == "help") { onNavigate("help") }
                     Box(Modifier.padding(vertical = 12.dp).fillMaxWidth().height(1.dp).background(P.border))
+                }
+                if (vm.mediaSources.isNotEmpty()) {
+                    item(key = "head-plugins") {
+                        Text("插件", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = P.text3,
+                            modifier = Modifier.padding(start = 10.dp, bottom = 4.dp))
+                    }
+                    items(vm.mediaSources, key = { it.routeKey }) { src ->
+                        DrawerItem(
+                            icon = if (src.icon.isNotEmpty()) LineIcons.named(src.icon) else LineIcons.Cube,
+                            text = src.title,
+                            selected = page == src.routeKey,
+                            trailing = if (src.adult) "18+" else "",
+                        ) { onNavigate(src.routeKey) }
+                    }
+                    item(key = "div-plugins") {
+                        Box(Modifier.padding(vertical = 10.dp).fillMaxWidth().height(1.dp).background(P.border))
+                    }
                 }
                 // 视频分区：下载好的视频；网盘分区：网盘分享的解析记录（点开后点一下就重新解析）
                 for ((kind, title) in listOf("video" to "视频分区", "pan" to "网盘分区")) {
@@ -1684,6 +1703,7 @@ private fun SettingsScreen(vm: MainViewModel, chooseAvatar: () -> Unit, back: ()
         Triple("cloud", "谷歌云盘", LineIcons.CloudUp) to "把下载的文件备份到谷歌云盘",
         Triple("background", "后台与网站登录", LineIcons.Globe) to "锁屏后继续下载、用移动数据时、导入网站登录信息",
         Triple("core", "解析内核", LineIcons.Refresh) to "网站改版解析不了时，在这里更新",
+        Triple("plugins", "插件", LineIcons.Cube) to "安装第三方插件包（.zip）、启用或管理插件",
         Triple("help", "新手帮助", LineIcons.Help) to "每个功能怎么用、常见问题、QQ 交流群",
         Triple("about", "关于", LineIcons.Info) to "版本、检查更新、QQ 群、GitHub",
     )
@@ -1793,6 +1813,7 @@ private fun SettingsScreen(vm: MainViewModel, chooseAvatar: () -> Unit, back: ()
             if (section == "cloud") SettingsGroup { CloudRows(vm) }
             if (section == "background") SettingsGroup { BackgroundRows(vm) }
             if (section == "core") SettingsGroup { CoreRows(vm) }
+            if (section == "plugins") PluginSettingsSection(vm)
             if (section == "help") HelpContent(vm)
             if (section == "about") SettingsGroup {
                 val rel = vm.appRelease

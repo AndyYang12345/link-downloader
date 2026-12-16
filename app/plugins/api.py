@@ -21,6 +21,18 @@ class PluginInfo:
     plugin_id: str
     plugin_name: str = ''
     plugin_version: str = ''
+    platform: str = 'desktop'
+
+
+@dataclass(frozen=True)
+class WebResponse:
+    """context.web.fetch 的返回值（移动端/通用宿主网络抓取）。"""
+    status: int = 0
+    url: str = ''
+    text: str = ''
+    content: bytes = b''
+    headers: dict[str, str] = field(default_factory=dict)
+    user_agent: str = ''
 
 
 @dataclass(frozen=True)
@@ -65,15 +77,24 @@ class _HostService:
 
 
 class UiService(_HostService):
-    def __init__(self, owner: str, host: Any, page_registrar: Callable[..., Any] | None = None):
+    def __init__(self, owner: str, host: Any, page_registrar: Callable[..., Any] | None = None,
+                 media_registrar: Callable[..., Any] | None = None):
         super().__init__(owner, host)
         self._page_registrar = page_registrar
+        self._media_registrar = media_registrar
 
     def add_page(self, key: str, title: str, factory: Callable[[], Any], icon: str | None = None) -> None:
-        """注册一个页面；宿主在插件加载成功后挂载。factory 返回 QWidget。"""
+        """注册一个桌面页面；宿主在插件加载成功后挂载。factory 返回 QWidget。"""
         if self._page_registrar is None:
             raise PluginError('宿主没有提供页面注册服务')
         self._page_registrar(self._owner, key, title, factory, icon)
+
+    def register_media_source(self, key: str, title: str, provider: Any, *,
+                              icon: str | None = None, adult: bool = False) -> None:
+        """注册一个跨平台通用媒体源提供器（移动端 Android / 鸿蒙 原生渲染）。"""
+        if self._media_registrar is None:
+            raise PluginError('宿主没有提供媒体源注册服务')
+        self._media_registrar(self._owner, key, title, provider, icon=icon, adult=adult)
 
     def open_page(self, key: str) -> None:
         self._call('plugin_open_page', self._owner, key)
@@ -139,6 +160,15 @@ class WebService(_HostService):
         return self._call('plugin_capture_site', self._owner, url, profile=profile, title=title,
                           message=message, browser=browser, user_agent=user_agent)
 
+    @property
+    def supports_fetch(self) -> bool:
+        return callable(getattr(self._host, 'plugin_web_fetch', None))
+
+    def fetch(self, url: str, *, method: str = 'GET', headers: dict[str, str] | None = None,
+              timeout: float = 20.0, binary: bool = False) -> WebResponse:
+        return self._call('plugin_web_fetch', self._owner, url, method=method,
+                          headers=headers, timeout=timeout, binary=binary)
+
 
 class ExtractorService:
     def __init__(self, owner: str):
@@ -166,16 +196,22 @@ class PluginContext:
     storage: Any
     network: NetworkService
 
+    @property
+    def platform(self) -> str:
+        return self.info.platform
 
-def make_context(*, manifest, storage, host: Any, host_version: str, manager: Any) -> PluginContext:
+
+def make_context(*, manifest, storage, host: Any, host_version: str, manager: Any,
+                 platform: str = 'desktop') -> PluginContext:
     """创建传给插件 register() 的上下文。
 
-    manager 必须提供 register_page(owner, key, title, factory, icon)：
-    页面注册由 manager 统一挂载，这样插件初始化失败时可以丢弃未完成的注册。
+    manager 必须提供 register_page(owner, key, title, factory, icon) 以及可选的
+    register_media_source(owner, key, title, provider, icon=..., adult=...)。
     """
     owner = manifest.id
-    info = PluginInfo(API_VERSION, host_version, owner, manifest.name, manifest.version)
-    ui = UiService(owner, host, page_registrar=manager.register_page)
+    info = PluginInfo(API_VERSION, host_version, owner, manifest.name, manifest.version, platform=platform)
+    media_reg = getattr(manager, 'register_media_source', None)
+    ui = UiService(owner, host, page_registrar=manager.register_page, media_registrar=media_reg)
     return PluginContext(
         info=info, log=_Logger(owner, manifest.name), ui=ui,
         tasks=TaskService(owner, host), extractors=ExtractorService(owner),

@@ -105,6 +105,7 @@ class VideoItem(val id: Long, val url: String, override val batch: Int) : Result
     var listInfo by mutableStateOf("")      // 投稿视频 305 个 · 共 19 个列表
     var clip: Pair<Double, Double>? = null      // 上次「只下一段」填的时间（再打开时还在）
     var autoRes: Int? = null          // 从选集加入且勾了「自动下载」：解析完按这个清晰度下载（0 = 最高）
+    var subfolder: String = ""        // 插件可选指定的相对下载子目录（如 sub 或 sub/精选）
 
     /** 图文只选了几张时，清晰度那一行跟着写「所选 2 张图片」（原来是「全部 17 张图片」），实况也只数选中的。
      *  和电脑版 core.picked_label 一致，改这里要一起改 */
@@ -138,6 +139,32 @@ data class CookieSite(val site: String, val name: String, val count: Int, val ag
 data class LoginState(val state: String, val text: String)
 
 data class BiliAccount(val loggedIn: Boolean, val name: String = "", val vipLabel: String = "", val expired: Boolean = false)
+
+data class PluginInfoItem(
+    val id: String,
+    val name: String,
+    val version: String,
+    val description: String,
+    val author: String,
+    val license: String,
+    val homepage: String,
+    val adult: Boolean,
+    val enabled: Boolean,
+    val loaded: Boolean,
+    val error: String,
+    val hasMediaSource: Boolean,
+)
+
+data class PluginMediaSource(
+    val pluginId: String,
+    val pluginName: String,
+    val key: String,
+    val title: String,
+    val icon: String,
+    val adult: Boolean,
+) {
+    val routeKey get() = "plugin:$pluginId:$key"
+}
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
@@ -261,6 +288,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var showTour by mutableStateOf(false)
     var galleryItem by mutableStateOf<VideoItem?>(null)     // 正在选图片的图文帖
     var showQrScanner by mutableStateOf(false)               // 扫二维码界面
+    var plugins by mutableStateOf(listOf<PluginInfoItem>())
+        private set
+    var mediaSources by mutableStateOf(listOf<PluginMediaSource>())
+        private set
+    var pluginsRestartRequired by mutableStateOf(false)
+        private set
+    var pluginBusy by mutableStateOf(false)
+        private set
     private val freshInstall = prefs.all.isEmpty()
 
     fun loadHelp() {
@@ -315,6 +350,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         refreshBattery()
         DownloadRepo.onMessage = { toast(it) }
         DownloadRepo.onDone = { task -> onDownloaded(task) }
+        PluginHostBridge.onNotify = { text, _ -> toast(text) }
+        PluginHostBridge.onAddUrls = { urls, preferHeight, autoDownload, subfolder ->
+            val res = if (autoDownload) preferHeight else null
+            viewModelScope.launch(Dispatchers.Main) {
+                submitUrls(urls, autoRes = res, quiet = false, subfolder = subfolder)
+                if (!autoDownload) homeRequest = true
+            }
+            urls.size
+        }
         // 流量保护：换到移动数据时暂停下载（设置 → 后台与网站登录 →「用移动数据时」）
         NetGuard.changeMode(prefs.getString("metered_mode", "ask").let { if (it == "continue" || it == "wifi") it else "ask" })
         NetGuard.onMessage = { toast(it) }
@@ -341,6 +385,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             refreshBili()
             refreshCookies()
             loadHistory()
+            refreshPlugins()
             refreshCore()
             resumeRetry()
             runCatching { android.util.Log.i("VDStart", "yt-dlp preloaded in ${PyBridge.preload()} s") }   // 第一次解析不用再等加载
@@ -572,6 +617,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         DownloadRepo.onMessage = null
         DownloadRepo.onDone = null
+        PluginHostBridge.onNotify = null
+        PluginHostBridge.onAddUrls = null
         AppUpdate.onMessage = null
         AppUpdate.commenting = { false }
         super.onCleared()
@@ -1135,7 +1182,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 返回开始解析的个数：新加的，加上以前没解析成功、这次又粘贴的 */
     fun submitUrls(urls: List<String>, fromCollection: Boolean = false, autoRes: Int? = null, quiet: Boolean = false,
-                   batch: Int = ++batchNo): Int {
+                   batch: Int = ++batchNo, subfolder: String = ""): Int {
+        val cleanSub = Storage.safeSubfolder(subfolder)
         if (fresh && urls.isNotEmpty()) {       // 新的一批：清掉之前的解析结果（下载不受影响）
             items.clear()
             pan.clear()
@@ -1147,12 +1195,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // 上次没解析成功的又粘贴一次（登录好了、开了代理再分享过来）：重新解析，不是只说一句「已经在列表里了」
         val asked = urls.toSet()
         val again = items.filter { it.url in asked && it.state == "error" }
-        again.forEach { it.autoRes = autoRes; parse(it) }
+        again.forEach {
+            it.autoRes = autoRes
+            if (cleanSub.isNotEmpty()) it.subfolder = cleanSub
+            parse(it)
+        }
         // 新解析的放在最上面；一次加入多个时保持原来的先后顺序
         fresh.forEachIndexed { i, url ->
             VideoItem(ids.getAndIncrement(), url, batch).also {
                 it.fromCollection = fromCollection
                 it.autoRes = autoRes
+                it.subfolder = cleanSub
                 items.add(i, it)
                 parse(it)
             }
@@ -1266,6 +1319,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         item.duration = r.optDouble("duration", 0.0)
         item.thumbnail = r.optString("thumbnail")
         item.locked = r.optString("locked")
+        if (item.subfolder.isEmpty()) {
+            item.subfolder = Storage.safeSubfolder(r.optString("subfolder"))
+        }
         val arr = r.getJSONArray("options")
         item.options = List(arr.length()) {
             val o = arr.getJSONObject(it)
@@ -1805,5 +1861,134 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------------ 插件管理（通用宿主，不含站点逻辑）
+
+    fun refreshPlugins() {
+        viewModelScope.launch(Dispatchers.IO) {
+            awaitReady()
+            val listRes = runCatching { PyBridge.pluginsList() }.getOrNull()
+            val srcRes = runCatching { PyBridge.pluginsMediaSources() }.getOrNull()
+            val parsedPlugins = buildList {
+                val arr = listRes?.optJSONArray("plugins") ?: return@buildList
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    add(
+                        PluginInfoItem(
+                            id = o.optString("id"),
+                            name = o.optString("name"),
+                            version = o.optString("version"),
+                            description = o.optString("description"),
+                            author = o.optString("author"),
+                            license = o.optString("license"),
+                            homepage = o.optString("homepage"),
+                            adult = o.optBoolean("adult"),
+                            enabled = o.optBoolean("enabled"),
+                            loaded = o.optBoolean("loaded"),
+                            error = o.optString("error"),
+                            hasMediaSource = o.optBoolean("has_media_source"),
+                        )
+                    )
+                }
+            }
+            val parsedSources = buildList {
+                val arr = srcRes?.optJSONArray("sources") ?: return@buildList
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    add(
+                        PluginMediaSource(
+                            pluginId = o.optString("plugin_id"),
+                            pluginName = o.optString("plugin_name"),
+                            key = o.optString("key"),
+                            title = o.optString("title"),
+                            icon = o.optString("icon"),
+                            adult = o.optBoolean("adult"),
+                        )
+                    )
+                }
+            }
+            withContext(Dispatchers.Main) {
+                plugins = parsedPlugins
+                mediaSources = parsedSources
+            }
+        }
+    }
+
+    fun installPluginZip(uri: Uri) {
+        if (pluginBusy) return
+        pluginBusy = true
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            awaitReady()
+            val tmp = java.io.File(app.cacheDir, "plugin_install_${System.currentTimeMillis()}.zip")
+            val r = runCatching {
+                app.contentResolver.openInputStream(uri)!!.use { input ->
+                    tmp.outputStream().use { out -> input.copyTo(out) }
+                }
+                PyBridge.pluginsInstall(tmp.absolutePath)
+            }.getOrElse {
+                JSONObject().put("ok", false).put("error", "读取插件包失败：${it.message}")
+            }
+            tmp.delete()
+            withContext(Dispatchers.Main) {
+                pluginBusy = false
+                if (r.optBoolean("ok")) {
+                    val p = r.optJSONObject("plugin")
+                    val name = p?.optString("name").orEmpty().ifBlank { "插件" }
+                    val ver = p?.optString("version").orEmpty()
+                    if (r.optBoolean("restart_required")) {
+                        pluginsRestartRequired = true
+                        toast("已更新 $name $ver，重启应用后生效")
+                    } else {
+                        toast("已安装 $name $ver（默认关闭，请开启开关后重启生效）")
+                    }
+                    refreshPlugins()
+                } else {
+                    toast("安装失败：${r.optString("error", "未知错误")}")
+                }
+            }
+        }
+    }
+
+    fun setPluginEnabled(pluginId: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            awaitReady()
+            val r = runCatching { PyBridge.pluginsSetEnabled(pluginId, enabled) }
+                .getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "操作失败") }
+            withContext(Dispatchers.Main) {
+                if (r.optBoolean("ok")) {
+                    pluginsRestartRequired = true
+                    toast(if (enabled) "已启用插件，重启应用后生效" else "已关闭插件，重启应用后生效")
+                    refreshPlugins()
+                } else {
+                    toast("操作失败：${r.optString("error")}")
+                }
+            }
+        }
+    }
+
+    fun uninstallPlugin(pluginId: String, removeData: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            awaitReady()
+            val r = runCatching { PyBridge.pluginsUninstall(pluginId, removeData) }
+                .getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "卸载失败") }
+            withContext(Dispatchers.Main) {
+                if (r.optBoolean("ok")) {
+                    pluginsRestartRequired = true
+                    toast("已卸载插件，重启应用后生效")
+                    refreshPlugins()
+                } else {
+                    toast("卸载失败：${r.optString("error")}")
+                }
+            }
+        }
+    }
+
+    fun restartApp(ctx: Context) {
+        val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName) ?: return
+        launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        ctx.startActivity(launch)
+        android.os.Process.killProcess(android.os.Process.myPid())
     }
 }

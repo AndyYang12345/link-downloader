@@ -346,3 +346,13 @@ def register(context):
 - 插件没有隔离/权限限制；恶意插件和宿主同权限。
 - 不支持远程插件市场、签名校验或自动更新。
 - 插件页面使用 Qt 控件，需遵守界面线程规则；长耗时操作必须放到后台线程再用 `run_on_ui` 更新界面。
+
+## 12. 跨移动端插件协议（Android 与鸿蒙通用）
+
+为了在没有 PySide6 / Qt 的移动端（Android Jetpack Compose + Chaquopy、后续鸿蒙 ArkTS + CPython N-API）运行**同一份插件 zip 包**，且保持宿主零站点代码，Host API v1 补充了以下跨平台可选能力：
+
+- `context.platform`：`desktop` / `android` / `harmony`。插件在 `desktop` 上照常注册 Qt 页面；在移动端（或全平台）注册纯 Python 媒体源。
+- `context.web.supports_fetch` 与 `context.web.fetch(url, method='GET', headers=None, timeout=20.0, binary=False) -> WebResponse`：通过移动端原生浏览器内核（Android WebView / 鸿蒙 ArkWeb，与验证窗口共享 `CookieManager` 与真实浏览器 TLS/UA 指纹）发起请求，无需在移动端交叉编译 `curl_cffi`。
+- `context.ui.register_media_source(key, title, provider, *, icon=None, adult=False)`：注册通用媒体源提供器，由原生端渲染首页、搜索/筛选/分页、长按多选批量下载、详情页、内置播放器（Media3 / AVPlayer）、观看列表、自定义多收藏夹、随机播放、历史与管理页。
+- 统一 JSON 桥接层 `app/plugins/mobile_bridge.py`：纯 Python 标准库实现，向原生层暴露 `init` / `list_plugins_json` / `install_zip_json` / `set_enabled_json` / `uninstall_json` / `media_sources_json` / `media_call_json` / `media_image_bytes`；原生端只需注入 7 个回调（`capture_site`、`web_fetch`、`add_urls`、`open_external`、`notify`、`download_dir`、`proxy`），Android 与鸿蒙完全复用同一份桥接协议。
+- Android 插件版使用独立包名 `com.videodl.plugin`（与原作者 `com.videodl.app` 并存，可在鸿蒙卓易通中直接共存安装）。

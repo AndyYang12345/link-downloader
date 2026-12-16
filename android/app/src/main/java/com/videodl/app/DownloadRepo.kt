@@ -297,9 +297,11 @@ object DownloadRepo {
                     if (stop()) throw CancellationException("已取消")
                     setStatus(task, "saving")
                     task.mime = Storage.mimeOf(ext)
-                    val uri = Storage.saveMedia(app, output, name, task.mime, isCancelled = stop)
-                    val where = if (task.mime.startsWith("image/")) Storage.describePictures(app).let { if ('「' in it) it else "「$it」" }
-                                else "「${Storage.describe(app)}」"
+                    val sub = Storage.safeSubfolder(task.item.subfolder)
+                    val uri = Storage.saveMedia(app, output, name, task.mime, subfolder = sub, isCancelled = stop)
+                    val baseWhere = if (task.mime.startsWith("image/")) Storage.describePictures(app) else Storage.describe(app)
+                    val fullWhere = if (sub.isNotEmpty()) "$baseWhere/$sub" else baseWhere
+                    val where = if ('「' in fullWhere) fullWhere else "「$fullWhere」"
                     setStatus(task, "finishing")          // 视频已经存好：剩下的收尾很快，不再响应取消
                     val savedBase = name.substringBeforeLast('.')
                     // 原始弹幕存进「弹幕数据」文件夹（和电脑版一样，留给以后的播放器用）

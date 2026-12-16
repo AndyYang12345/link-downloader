@@ -92,15 +92,35 @@ object Storage {
         }.onFailure { android.util.Log.w("videodl", "设置 .nomedia 失败", it) }
     }
 
-    /** 下载好的视频、音频（主文件）：按保存位置存；GIF 是图片，存到相册（「图片/链接解析下载器」） */
-    fun saveMedia(ctx: Context, src: File, displayName: String, mime: String, isCancelled: () -> Boolean = { false }): Uri {
-        if (mime.startsWith("image/")) return saveToPictures(ctx, src, "", displayName, mime, isCancelled)
-        tree(ctx)?.let { return writeToTree(ctx, it, "", displayName, mime) { out -> copy(src, out, isCancelled) } }
+    /** 清洗插件传入的相对子目录：拒绝绝对路径、.. 越界、盘符和非法字符 */
+    fun safeSubfolder(raw: String): String {
+        val text = raw.trim().replace('\\', '/')
+        if (text.isEmpty() || text.startsWith("/")) return ""
+        val parts = mutableListOf<String>()
+        for (seg in text.split('/')) {
+            val s = seg.trim()
+            if (s.isEmpty() || s == ".") continue
+            if (s == ".." || ':' in s) return ""
+            val clean = safeName(s, 80)
+            if (clean.isEmpty() || clean == "." || clean == "..") return ""
+            parts.add(clean)
+            if (parts.size >= 3) break
+        }
+        return parts.joinToString("/")
+    }
+
+    /** 下载好的视频、音频（主文件）：按保存位置存（支持可选相对子目录 subfolder）；GIF 是图片，存到相册（「图片/链接解析下载器」） */
+    fun saveMedia(ctx: Context, src: File, displayName: String, mime: String, subfolder: String = "",
+                  isCancelled: () -> Boolean = { false }): Uri {
+        val sub = safeSubfolder(subfolder)
+        if (mime.startsWith("image/")) return saveToPictures(ctx, src, sub, displayName, mime, isCancelled)
+        tree(ctx)?.let { return writeToTree(ctx, it, sub, displayName, mime) { out -> copy(src, out, isCancelled) } }
         if (location(ctx) == "movies" && mime.startsWith("video/")) {
-            return save(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${Environment.DIRECTORY_MOVIES}/$FOLDER",
+            val dir = "${Environment.DIRECTORY_MOVIES}/$FOLDER" + if (sub.isNotEmpty()) "/$sub" else ""
+            return save(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, dir,
                 displayName, mime) { out -> copy(src, out, isCancelled) }
         }
-        return saveToDownloads(ctx, src, displayName, mime, isCancelled = isCancelled)
+        return saveToDownloads(ctx, src, displayName, mime, sub, isCancelled = isCancelled)
     }
 
     /** 字幕、弹幕数据这些附属文件：自选文件夹时放在它里面的子文件夹，否则在「下载/链接解析下载器/<子文件夹>」 */

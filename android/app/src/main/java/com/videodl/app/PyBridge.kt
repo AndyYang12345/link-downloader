@@ -26,6 +26,8 @@ object PyBridge {
                 module.callAttr("set_media_caps", MediaCaps)    // 这台手机能合并 / 播放哪些编码（YouTube 2K、4K）
                 module.callAttr("set_js_engine", JsEngine)      // YouTube 的 JS 验证交给系统 V8
                 module.callAttr("set_page_fetcher", PageFetcher(ctx.applicationContext))    // 抖音实况图
+                PluginHostBridge.attach(ctx.applicationContext)
+                module.callAttr("init_plugins", PluginHostBridge)
                 initialized = true
             }
         }
@@ -168,6 +170,19 @@ object PyBridge {
         val arr = JSONArray(module.callAttr("extract_urls", text).toString())
         return List(arr.length()) { arr.getString(it) }
     }
+
+    // ---------------------------------------------------------- 插件系统（通用 JSON 桥接）
+    fun pluginsList(): JSONObject = JSONObject(module.callAttr("plugins_list").toString())
+    fun pluginsInstall(zipPath: String): JSONObject = JSONObject(module.callAttr("plugins_install", zipPath).toString())
+    fun pluginsSetEnabled(pluginId: String, enabled: Boolean): JSONObject =
+        JSONObject(module.callAttr("plugins_set_enabled", pluginId, enabled).toString())
+    fun pluginsUninstall(pluginId: String, removeData: Boolean): JSONObject =
+        JSONObject(module.callAttr("plugins_uninstall", pluginId, removeData).toString())
+    fun pluginsMediaSources(): JSONObject = JSONObject(module.callAttr("plugins_media_sources").toString())
+    fun pluginsMediaCall(pluginId: String, sourceKey: String, action: String, args: JSONObject = JSONObject()): JSONObject =
+        JSONObject(module.callAttr("plugins_media_call", pluginId, sourceKey, action, args.toString()).toString())
+    fun pluginsMediaImage(pluginId: String, sourceKey: String, url: String): ByteArray =
+        module.callAttr("plugins_media_image", pluginId, sourceKey, url).toJava(ByteArray::class.java)
 }
 
 /** 内核更新的下载进度（0~1）。 */

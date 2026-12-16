@@ -28,6 +28,16 @@ class PageSpec:
 
 
 @dataclass
+class MediaSourceSpec:
+    owner: str
+    key: str
+    title: str
+    provider: Any
+    icon: str | None = None
+    adult: bool = False
+
+
+@dataclass
 class LoadedPlugin:
     manifest: Manifest
     context: PluginContext
@@ -57,12 +67,14 @@ class PluginManager:
     """
 
     def __init__(self, host: Any = None, store: PluginStore | None = None,
-                 host_version: str = APP_VERSION):
+                 host_version: str = APP_VERSION, platform: str = 'desktop'):
         self.host = host
         self.store = store or PluginStore()
         self.host_version = host_version
+        self.platform = platform
         self._loaded: dict[str, LoadedPlugin] = {}
         self._pages: dict[str, list[PageSpec]] = {}
+        self._media_sources: dict[str, list[MediaSourceSpec]] = {}
         self._errors: dict[str, str] = {}
         self._loading: set[str] = set()
         self._started = False
@@ -83,6 +95,35 @@ class PluginManager:
         if plugin_id is not None:
             return list(self._pages.get(plugin_id, ()))
         return [p for specs in self._pages.values() for p in specs]
+
+    def media_sources(self, plugin_id: str | None = None) -> list[MediaSourceSpec]:
+        if plugin_id is not None:
+            return list(self._media_sources.get(plugin_id, ()))
+        return [s for specs in self._media_sources.values() for s in specs]
+
+    def get_media_source(self, plugin_id: str, key: str) -> MediaSourceSpec | None:
+        for spec in self._media_sources.get(plugin_id, ()):
+            if spec.key == key:
+                return spec
+        return None
+
+    def register_media_source(self, owner: str, key: str, title: str, provider: Any, *,
+                              icon: str | None = None, adult: bool = False) -> None:
+        if not isinstance(owner, str) or not owner:
+            raise PluginError('媒体源注册缺少插件 id')
+        if not isinstance(key, str) or not key.strip():
+            raise PluginError('媒体源 key 不能为空')
+        if not isinstance(title, str) or not title.strip():
+            raise PluginError('媒体源标题不能为空')
+        if provider is None:
+            raise PluginError('媒体源 provider 不能为空')
+        specs = self._media_sources.setdefault(owner, [])
+        if any(s.key == key for s in specs):
+            raise PluginError(f'媒体源 key 重复：{key}')
+        specs.append(MediaSourceSpec(
+            owner=owner, key=key.strip(), title=title.strip(), provider=provider,
+            icon=icon if isinstance(icon, str) else None, adult=bool(adult),
+        ))
 
     # ------------------------------------------------------------ 页面
     def register_page(self, owner: str, key: str, title: str, factory: Callable[[], Any],
@@ -167,13 +208,14 @@ class PluginManager:
         data_dir = self.store.data_dir(manifest.id)
         storage = PluginStorage(data_dir)
         context = make_context(manifest=manifest, storage=storage, host=self.host,
-                               host_version=self.host_version, manager=self)
+                               host_version=self.host_version, manager=self, platform=self.platform)
         self._loading.add(manifest.id)
         try:
             loaded_module = load_plugin(manifest, self.store.code_dir(manifest.id), context)
         except Exception as e:  # noqa: BLE001
             registry.unregister_owner(manifest.id)
             self._pages.pop(manifest.id, None)
+            self._media_sources.pop(manifest.id, None)
             self._errors[manifest.id] = str(e)
             log.error('插件 %s 加载失败：%s', manifest.id, e)
             return

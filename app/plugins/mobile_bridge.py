@@ -1,0 +1,437 @@
+"""跨移动端（Android / 鸿蒙）通用的插件 JSON 桥接层。
+
+纯 Python 标准库实现，不依赖 PySide6、Android SDK 或鸿蒙 SDK：
+- Android 端由 Chaquopy（PyBridge.kt → android_bridge.py）调用；
+- 鸿蒙端由 CPython N-API（PyBridge.ets）直接调用同一份接口。
+"""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from .. import APP_VERSION
+from .api import PluginError, SiteCapture, WebResponse
+from .manager import PluginManager
+from .store import InstalledPlugin, PluginStore, StoreError
+
+log = logging.getLogger('app.plugins.mobile')
+
+_lock = threading.RLock()
+_manager: PluginManager | None = None
+_host: MobilePluginHost | None = None
+
+MEDIA_ACTIONS = frozenset({
+    'status',
+    'confirm_age',
+    'verify',
+    'clear_session',
+    'home',
+    'search',
+    'detail',
+    'download',
+    'library_snapshot',
+    'library_action',
+    'queue_build',
+})
+
+
+def safe_subfolder(raw: Any) -> str:
+    """清洗插件指定的相对下载子目录（拒绝绝对路径、.. 越界、盘符和非法字符）。"""
+    if not isinstance(raw, str):
+        return ''
+    text = raw.strip().replace('\\', '/')
+    if not text or text.startswith('/'):
+        return ''
+    parts: list[str] = []
+    for seg in text.split('/'):
+        seg = seg.strip()
+        if not seg or seg == '.':
+            continue
+        if seg == '..' or ':' in seg:
+            return ''
+        clean = ''.join('_' if ch in '<>:"|?*' or ord(ch) < 32 else ch for ch in seg).strip(' .')
+        if not clean or clean in ('.', '..'):
+            return ''
+        parts.append(clean[:80])
+        if len(parts) >= 3:
+            break
+    return '/'.join(parts)
+
+
+class MobilePluginHost:
+    """把 PluginManager 的宿主回调转发给原生层（Kotlin / ArkTS）提供的对象。
+
+    native 可选方法（均接收基本类型或 JSON 字符串，返回 JSON 字符串或基本类型）：
+      capture_site(plugin_id, url, title, message, profile) -> json str
+      web_fetch(plugin_id, url, method, headers_json, timeout_ms, binary) -> json str
+      add_urls(plugin_id, urls_json, prefer_height, auto_download, subfolder) -> int | None
+      open_external(plugin_id, url) -> None
+      notify(plugin_id, text, kind) -> None
+      download_dir() -> str
+      proxy() -> str
+    """
+
+    def __init__(self, native: Any = None):
+        self.native = native
+
+    def _fn(self, name: str):
+        fn = getattr(self.native, name, None) if self.native is not None else None
+        return fn if callable(fn) else None
+
+    def plugin_capture_site(
+        self,
+        plugin_id: str,
+        url: str,
+        *,
+        profile: str = 'main',
+        title: str = '',
+        message: str = '',
+        browser: str = '',
+        user_agent: str = '',
+    ) -> SiteCapture | None:
+        fn = self._fn('capture_site')
+        if fn is None:
+            raise PluginError('当前移动端宿主未接入站点验证窗口')
+        raw = str(fn(plugin_id, str(url), str(title), str(message), str(profile)) or '')
+        if not raw:
+            return None
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get('cancelled'):
+            return None
+        if data.get('error'):
+            raise PluginError(str(data['error']))
+        cookies = data.get('cookies')
+        if not isinstance(cookies, list):
+            cookies = []
+        return SiteCapture(
+            cookies=cookies,
+            user_agent=str(data.get('user_agent') or user_agent or ''),
+            browser=str(data.get('browser') or browser or 'WebView'),
+            profile=str(profile or 'main'),
+            captured_at=float(data.get('captured_at') or time.time()),
+        )
+
+    def plugin_web_fetch(
+        self,
+        plugin_id: str,
+        url: str,
+        *,
+        method: str = 'GET',
+        headers: dict[str, str] | None = None,
+        timeout: float = 20.0,
+        binary: bool = False,
+    ) -> WebResponse:
+        fn = self._fn('web_fetch')
+        if fn is None:
+            raise PluginError('当前移动端宿主未接入 WebView 网络请求能力')
+        timeout_ms = max(1000, int(float(timeout or 20.0) * 1000))
+        raw = str(
+            fn(
+                plugin_id,
+                str(url),
+                str(method or 'GET').upper(),
+                json.dumps(headers or {}, ensure_ascii=False),
+                timeout_ms,
+                bool(binary),
+            )
+            or ''
+        )
+        if not raw:
+            raise PluginError('网页组件未返回响应')
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise PluginError('网页组件返回格式异常')
+        if data.get('error'):
+            raise PluginError(str(data['error']))
+        body = b''
+        text = str(data.get('text') or '')
+        if binary and data.get('body_b64'):
+            try:
+                body = base64.b64decode(str(data['body_b64']))
+            except Exception as e:  # noqa: BLE001
+                raise PluginError(f'响应二进制解码失败：{e}') from None
+        elif text:
+            body = text.encode('utf-8', errors='replace')
+        resp_headers = data.get('headers') if isinstance(data.get('headers'), dict) else {}
+        return WebResponse(
+            status=int(data.get('status') or 0),
+            url=str(data.get('url') or url),
+            text=text,
+            content=body,
+            headers={str(k): str(v) for k, v in resp_headers.items()},
+            user_agent=str(data.get('user_agent') or ''),
+        )
+
+    def plugin_add_url(
+        self,
+        plugin_id: str,
+        url: str,
+        *,
+        prefer_height: int | None = None,
+        auto_download: bool = False,
+        subfolder: str | None = None,
+    ) -> None:
+        self.plugin_add_urls(
+            plugin_id,
+            [url],
+            prefer_height=prefer_height,
+            auto_download=auto_download,
+            subfolder=subfolder,
+        )
+
+    def plugin_add_urls(
+        self,
+        plugin_id: str,
+        urls: list[str],
+        *,
+        prefer_height: int | None = None,
+        auto_download: bool = False,
+        subfolder: str | None = None,
+    ) -> int:
+        fn = self._fn('add_urls')
+        if fn is None:
+            raise PluginError('当前移动端宿主未接入下载队列')
+        clean = [str(u).strip() for u in (urls or ()) if isinstance(u, str) and u.strip()]
+        if not clean:
+            return 0
+        sub = safe_subfolder(subfolder)
+        res = fn(
+            plugin_id,
+            json.dumps(clean, ensure_ascii=False),
+            int(prefer_height or 0),
+            bool(auto_download),
+            sub,
+        )
+        try:
+            return int(res) if res is not None else len(clean)
+        except (TypeError, ValueError):
+            return len(clean)
+
+    def plugin_open_external(self, plugin_id: str, url: str) -> None:
+        fn = self._fn('open_external')
+        if fn is not None:
+            fn(plugin_id, str(url))
+
+    def plugin_notify(self, plugin_id: str, text: str, kind: str = 'info') -> None:
+        fn = self._fn('notify')
+        if fn is not None:
+            fn(plugin_id, str(text), str(kind or 'info'))
+
+    def plugin_download_dir(self) -> str:
+        fn = self._fn('download_dir')
+        return str(fn() or '') if fn is not None else ''
+
+    def plugin_proxy(self) -> str:
+        fn = self._fn('proxy')
+        return str(fn() or '') if fn is not None else ''
+
+
+def init(
+    data_dir: str | os.PathLike,
+    native_host: Any = None,
+    *,
+    platform: str = 'android',
+    host_version: str = APP_VERSION,
+) -> PluginManager:
+    """初始化移动端插件管理器并加载已启用插件。"""
+    global _manager, _host
+    with _lock:
+        if _manager is not None:
+            if native_host is not None:
+                set_native_host(native_host)
+            return _manager
+        root = Path(data_dir) / 'plugins'
+        _host = MobilePluginHost(native_host)
+        store = PluginStore(root)
+        _manager = PluginManager(
+            host=_host,
+            store=store,
+            host_version=host_version,
+            platform=platform,
+        )
+        _manager.load_enabled()
+        return _manager
+
+
+def set_native_host(native_host: Any) -> None:
+    """更新原生宿主回调对象（例如 Activity/ViewModel 重建后重新绑定）。"""
+    with _lock:
+        if _host is not None:
+            _host.native = native_host
+        if _manager is not None and _host is not None:
+            _manager.attach_host(_host)
+
+
+def manager() -> PluginManager | None:
+    return _manager
+
+
+def reset_for_tests() -> None:
+    global _manager, _host
+    with _lock:
+        _manager = None
+        _host = None
+
+
+def _dumps(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _require_manager() -> PluginManager:
+    if _manager is None:
+        raise PluginError('插件系统尚未初始化')
+    return _manager
+
+
+def _plugin_entry_dict(mgr: PluginManager, inst: InstalledPlugin) -> dict[str, Any]:
+    m = inst.manifest
+    loaded = inst.plugin_id in mgr.loaded()
+    err = mgr.errors.get(inst.plugin_id) or inst.error or ''
+    sources = [
+        {
+            'key': s.key,
+            'title': s.title,
+            'icon': s.icon or '',
+            'adult': bool(s.adult),
+        }
+        for s in mgr.media_sources(inst.plugin_id)
+    ]
+    return {
+        'id': inst.plugin_id,
+        'name': m.name if m else inst.plugin_id,
+        'version': m.version if m else '',
+        'description': m.description if m else '',
+        'author': m.author if m else '',
+        'license': m.license if m else '',
+        'homepage': m.homepage if m else '',
+        'adult': bool(m.adult) if m else False,
+        'enabled': bool(inst.enabled),
+        'loaded': loaded,
+        'error': err,
+        'has_media_source': bool(sources),
+        'media_sources': sources,
+    }
+
+
+def list_plugins_json() -> str:
+    try:
+        mgr = _require_manager()
+        items = [_plugin_entry_dict(mgr, inst) for inst in mgr.store.installed()]
+        global_err = mgr.errors.get('*', '')
+        return _dumps({'ok': True, 'plugins': items, 'error': global_err})
+    except Exception as e:  # noqa: BLE001
+        return _dumps({'ok': False, 'plugins': [], 'error': str(e)})
+
+
+def install_zip_json(zip_path: str) -> str:
+    try:
+        mgr = _require_manager()
+        manifest = mgr.store.install_zip(zip_path)
+        inst = next((p for p in mgr.store.installed() if p.plugin_id == manifest.id), None)
+        if inst is None:
+            return _dumps({'ok': False, 'error': '插件安装后未找到安装记录'})
+        return _dumps({
+            'ok': True,
+            'plugin': _plugin_entry_dict(mgr, inst),
+            'restart_required': bool(inst.enabled),
+        })
+    except (StoreError, PluginError, OSError) as e:
+        return _dumps({'ok': False, 'error': str(e)})
+    except Exception as e:  # noqa: BLE001
+        return _dumps({'ok': False, 'error': str(e)})
+
+
+def set_enabled_json(plugin_id: str, enabled: bool) -> str:
+    try:
+        mgr = _require_manager()
+        mgr.set_enabled(str(plugin_id), bool(enabled))
+        return _dumps({'ok': True, 'restart_required': True})
+    except Exception as e:  # noqa: BLE001
+        return _dumps({'ok': False, 'error': str(e)})
+
+
+def uninstall_json(plugin_id: str, remove_data: bool = False) -> str:
+    try:
+        mgr = _require_manager()
+        mgr.store.uninstall(str(plugin_id), remove_data=bool(remove_data))
+        return _dumps({'ok': True, 'restart_required': True})
+    except Exception as e:  # noqa: BLE001
+        return _dumps({'ok': False, 'error': str(e)})
+
+
+def media_sources_json() -> str:
+    try:
+        mgr = _require_manager()
+        out = []
+        loaded = mgr.loaded()
+        for spec in mgr.media_sources():
+            lp = loaded.get(spec.owner)
+            out.append({
+                'plugin_id': spec.owner,
+                'plugin_name': lp.manifest.name if lp else spec.owner,
+                'key': spec.key,
+                'title': spec.title,
+                'icon': spec.icon or '',
+                'adult': bool(spec.adult or (lp.manifest.adult if lp else False)),
+            })
+        return _dumps({'ok': True, 'sources': out})
+    except Exception as e:  # noqa: BLE001
+        return _dumps({'ok': False, 'sources': [], 'error': str(e)})
+
+
+def _classify_error(exc: BaseException) -> str:
+    code = getattr(exc, 'error_code', None) or getattr(exc, 'code', None)
+    if isinstance(code, str) and code:
+        return code
+    name = type(exc).__name__.lower()
+    if 'verification' in name or 'challenge' in name:
+        return 'verification_required'
+    if 'age' in name:
+        return 'age_required'
+    return 'error'
+
+
+def media_call_json(plugin_id: str, source_key: str, action: str, args_json: str = '{}') -> str:
+    """统一 RPC 入口：原生 UI 通过 JSON 调用插件媒体源方法。"""
+    try:
+        mgr = _require_manager()
+        act = str(action or '').strip()
+        if act not in MEDIA_ACTIONS:
+            return _dumps({'ok': False, 'code': 'unsupported_action', 'error': f'不支持的媒体源操作：{act}'})
+        spec = mgr.get_media_source(str(plugin_id), str(source_key))
+        if spec is None:
+            return _dumps({'ok': False, 'code': 'not_found', 'error': f'找不到媒体源 {plugin_id}/{source_key}'})
+        fn = getattr(spec.provider, act, None)
+        if not callable(fn):
+            return _dumps({'ok': False, 'code': 'unsupported_action', 'error': f'该插件未实现 {act}'})
+        kwargs = json.loads(args_json) if args_json else {}
+        if not isinstance(kwargs, dict):
+            return _dumps({'ok': False, 'code': 'invalid_args', 'error': '参数必须是 JSON 对象'})
+        result = fn(**kwargs)
+        return _dumps({'ok': True, 'data': result})
+    except Exception as e:  # noqa: BLE001
+        log.warning('media_call %s/%s.%s 失败：%s', plugin_id, source_key, action, e)
+        return _dumps({'ok': False, 'code': _classify_error(e), 'error': str(e)})
+
+
+def media_image_bytes(plugin_id: str, source_key: str, url: str) -> bytes:
+    """拉取需要插件会话/Referer 的封面或缩略图二进制数据。"""
+    try:
+        mgr = _require_manager()
+        spec = mgr.get_media_source(str(plugin_id), str(source_key))
+        if spec is None:
+            return b''
+        fn = getattr(spec.provider, 'image', None)
+        if not callable(fn):
+            return b''
+        data = fn(str(url))
+        return bytes(data) if data else b''
+    except Exception as e:  # noqa: BLE001
+        log.debug('media_image %s/%s 失败：%s', plugin_id, source_key, e)
+        return b''

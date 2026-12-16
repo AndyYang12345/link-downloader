@@ -32,7 +32,7 @@
 
     <application
         android:name="com.chaquo.python.android.PyApplication"
-        android:label="链接解析下载器"
+        android:label="链接解析下载器 插件版"
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -99,6 +99,19 @@
         <activity
             android:name=".CommentViewerActivity"
             android:exported="false" />
+
+        <!-- 插件通用站点验证（WebView 捕获 Cookie 与 User-Agent） -->
+        <activity
+            android:name=".PluginVerifyActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- 插件通用内置视频播放器（Media3 ExoPlayer，支持横竖屏切换） -->
+        <activity
+            android:name=".PluginPlayerActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:theme="@style/AppTheme" />
 
         <!-- 应用内更新：把下好的安装包给手机的安装程序读（只有点了「安装」才临时给，只能读那一个文件夹） -->
         <provider

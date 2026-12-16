@@ -20,14 +20,16 @@ _cols = {}           # key -> 所属合集/播放列表（见 app/collection.py�
 _lock = threading.Lock()
 _core = None
 _history = None
+_files_dir = ''
 
 
 def init(files_dir, cache_dir, crypto=None):
     """App 启动时调用：把登录信息、下载历史等放到 App 私有目录。
     crypto：Kotlin 端的 SecureStore（encrypt / decrypt，收发都是 base64 字符串），密钥在 Android Keystore 里。"""
-    global _ready, _core, _history
+    global _ready, _core, _history, _files_dir
     if _ready:
         return
+    _files_dir = files_dir
     os.environ['APPDATA'] = files_dir          # bilibili.py 把登录信息存在 %APPDATA%\\VideoDownloader
     os.environ.setdefault('HOME', files_dir)
     os.environ['TMPDIR'] = cache_dir
@@ -527,6 +529,12 @@ def _video_result(info, url, s, logger, probe=True):
                            core.short_summary(info, options, length))
     except Exception:  # noqa: BLE001 - 记不上历史不影响解析
         pass
+    subfolder = ''
+    try:
+        from app.plugins.mobile_bridge import safe_subfolder
+        subfolder = safe_subfolder(info.get('vd_subfolder'))
+    except Exception:  # noqa: BLE001
+        subfolder = ''
     return {
         'key': key,
         'url': info.get('webpage_url') or url,
@@ -541,6 +549,7 @@ def _video_result(info, url, s, logger, probe=True):
         'comment_count': info.get('comment_count') or 0,
         'history': hist,
         'collection': _col_summary(col),
+        'subfolder': subfolder,
         'gallery': core.gallery_summary(info) if core.is_gallery(info) else '',      # 图文帖：「17 张图片」
         # 图文帖的每张图：[第几张, 小图地址, 有没有实况, 原图地址]（卡片上的小缩略图、选图片的网格）
         'images': [[it['i'], it['thumb'], it['live'], it['url']] for it in core.gallery_items(info)]
@@ -2078,3 +2087,59 @@ def _net_error(e):
     if any(k in msg for k in ('timed out', 'Timeout', 'URLError', 'getaddrinfo', 'Connection', 'SSL', 'Errno')):
         return '网络连接失败，请检查网络后重试（' + msg[:120] + '）'
     return msg[:300]
+
+
+# ---------------------------------------------------------------- 插件系统（跨移动端通用 JSON 桥接）
+
+def init_plugins(native_host=None):
+    """初始化并加载已启用插件；失败不影响宿主启动。"""
+    try:
+        from app.plugins import mobile_bridge
+        data_root = os.path.join(_files_dir, 'VideoDownloader') if _files_dir else ''
+        mobile_bridge.init(data_root, native_host, platform='android')
+        return json.dumps({'ok': True}, ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001
+        return json.dumps({'ok': False, 'error': str(e)}, ensure_ascii=False)
+
+
+def set_plugin_host(native_host):
+    try:
+        from app.plugins import mobile_bridge
+        mobile_bridge.set_native_host(native_host)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def plugins_list():
+    from app.plugins import mobile_bridge
+    return mobile_bridge.list_plugins_json()
+
+
+def plugins_install(zip_path):
+    from app.plugins import mobile_bridge
+    return mobile_bridge.install_zip_json(zip_path)
+
+
+def plugins_set_enabled(plugin_id, enabled):
+    from app.plugins import mobile_bridge
+    return mobile_bridge.set_enabled_json(plugin_id, bool(enabled))
+
+
+def plugins_uninstall(plugin_id, remove_data=False):
+    from app.plugins import mobile_bridge
+    return mobile_bridge.uninstall_json(plugin_id, bool(remove_data))
+
+
+def plugins_media_sources():
+    from app.plugins import mobile_bridge
+    return mobile_bridge.media_sources_json()
+
+
+def plugins_media_call(plugin_id, source_key, action, args_json='{}'):
+    from app.plugins import mobile_bridge
+    return mobile_bridge.media_call_json(plugin_id, source_key, action, args_json)
+
+
+def plugins_media_image(plugin_id, source_key, url):
+    from app.plugins import mobile_bridge
+    return mobile_bridge.media_image_bytes(plugin_id, source_key, url)

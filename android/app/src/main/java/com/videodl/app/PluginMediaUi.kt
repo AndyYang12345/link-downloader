@@ -1,0 +1,1710 @@
+package com.videodl.app
+
+import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+private object PluginThumbCache {
+    private val cache = object : LruCache<String, ImageBitmap>(120) {}
+    fun get(key: String): ImageBitmap? = synchronized(cache) { cache.get(key) }
+    fun put(key: String, bmp: ImageBitmap) = synchronized(cache) { cache.put(key, bmp) }
+    fun clear() = synchronized(cache) { cache.evictAll() }
+}
+
+private data class MediaCardItem(
+    val id: String,
+    val title: String,
+    val cover: String,
+    val subtitle: String,
+    val duration: String,
+    val watchUrl: String,
+    val progressText: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("title", title)
+        .put("cover", cover)
+        .put("subtitle", subtitle)
+        .put("duration", duration)
+        .put("watch_url", watchUrl)
+}
+
+private data class MediaSection(val title: String, val items: List<MediaCardItem>)
+private data class MediaCategory(val label: String, val genre: String, val sort: String, val query: String)
+private data class MediaFavFolder(val id: String, val name: String, val items: List<MediaCardItem>)
+
+private fun parseCard(o: JSONObject): MediaCardItem = MediaCardItem(
+    id = o.optString("id"),
+    title = o.optString("title").ifBlank { o.optString("id") },
+    cover = o.optString("cover"),
+    subtitle = o.optString("subtitle"),
+    duration = o.optString("duration"),
+    watchUrl = o.optString("watch_url"),
+    progressText = o.optString("progress_text"),
+)
+
+private fun parseCardArray(arr: JSONArray?): List<MediaCardItem> {
+    if (arr == null) return emptyList()
+    return buildList {
+        for (i in 0 until arr.length()) {
+            arr.optJSONObject(i)?.let { add(parseCard(it)) }
+        }
+    }
+}
+
+/**
+ * 通用插件媒体源原生界面（Jetpack Compose + Media3）：
+ * 完全由 Python 侧 media_call JSON 协议驱动，零站点专用逻辑，未来鸿蒙 ArkUI 可 1:1 对照复用同一协议。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var tab by remember { mutableStateOf("home") }
+    var loading by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf("") }
+    var needVerify by remember { mutableStateOf(false) }
+    var needAgeConfirm by remember { mutableStateOf(false) }
+    var verified by remember { mutableStateOf(false) }
+    var statusDesc by remember { mutableStateOf("") }
+
+    // 首页数据
+    var homeSections by remember { mutableStateOf(listOf<MediaSection>()) }
+    var homeCategories by remember { mutableStateOf(listOf<MediaCategory>()) }
+
+    // 搜索数据
+    var searchQuery by remember { mutableStateOf("") }
+    var searchGenre by remember { mutableStateOf("") }
+    var searchSort by remember { mutableStateOf("") }
+    var searchPage by remember { mutableIntStateOf(1) }
+    var searchTotalPages by remember { mutableIntStateOf(1) }
+    var searchHasNext by remember { mutableStateOf(false) }
+    var searchItems by remember { mutableStateOf(listOf<MediaCardItem>()) }
+    var genreChoices by remember { mutableStateOf(listOf<String>()) }
+    var sortChoices by remember { mutableStateOf(listOf<String>()) }
+    var showPageJump by remember { mutableStateOf(false) }
+    var pageJumpInput by remember { mutableStateOf("") }
+
+    // 详情页状态
+    var detailId by remember { mutableStateOf<String?>(null) }
+    var detailData by remember { mutableStateOf<JSONObject?>(null) }
+    var detailLoading by remember { mutableStateOf(false) }
+    var detailError by remember { mutableStateOf("") }
+
+    // 本地库（列表 / 收藏夹 / 历史 / 管理设置）
+    var watchlist by remember { mutableStateOf(listOf<MediaCardItem>()) }
+    var favorites by remember { mutableStateOf(listOf<MediaFavFolder>()) }
+    var activeFavId by remember { mutableStateOf("") }
+    var historyList by remember { mutableStateOf(listOf<MediaCardItem>()) }
+    var downloadSubfolder by remember { mutableStateOf("") }
+    var perFavSubfolder by remember { mutableStateOf(false) }
+
+    // 多选模式与悬浮批量栏
+    var multiSelect by remember { mutableStateOf(false) }
+    val selectedMap = remember { mutableStateMapOf<String, MediaCardItem>() }
+    var showBatchDownloadMenu by remember { mutableStateOf(false) }
+    var favPickerItems by remember { mutableStateOf<List<MediaCardItem>?>(null) }
+    var showCreateFav by remember { mutableStateOf(false) }
+    var newFavName by remember { mutableStateOf("") }
+    var renameFavTarget by remember { mutableStateOf<MediaFavFolder?>(null) }
+    var renameFavInput by remember { mutableStateOf("") }
+
+    fun callApi(action: String, args: JSONObject = JSONObject(), onResult: (JSONObject) -> Unit) {
+        scope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                PyBridge.pluginsMediaCall(source.pluginId, source.key, action, args)
+            }.getOrElse {
+                JSONObject().put("ok", false).put("code", "error").put("error", it.message ?: "调用失败")
+            }
+            withContext(Dispatchers.Main) { onResult(res) }
+        }
+    }
+
+    fun applyLibrary(d: JSONObject) {
+        watchlist = parseCardArray(d.optJSONArray("watchlist"))
+        historyList = parseCardArray(d.optJSONArray("history"))
+        val favArr = d.optJSONArray("favorites")
+        val parsedFavs = buildList {
+            if (favArr != null) {
+                for (i in 0 until favArr.length()) {
+                    val f = favArr.optJSONObject(i) ?: continue
+                    add(MediaFavFolder(f.optString("id"), f.optString("name"), parseCardArray(f.optJSONArray("items"))))
+                }
+            }
+        }
+        favorites = parsedFavs
+        if (activeFavId.isEmpty() || parsedFavs.none { it.id == activeFavId }) {
+            activeFavId = parsedFavs.firstOrNull()?.id.orEmpty()
+        }
+        d.optJSONObject("settings")?.let { st ->
+            downloadSubfolder = st.optString("download_subfolder")
+            perFavSubfolder = st.optBoolean("per_favorite_subfolder")
+        }
+    }
+
+    fun loadLibrary() {
+        callApi("library_snapshot") { r ->
+            if (r.optBoolean("ok")) {
+                r.optJSONObject("data")?.let(::applyLibrary)
+            }
+        }
+    }
+
+    fun loadHome(force: Boolean = false) {
+        loading = true
+        errorMsg = ""
+        needVerify = false
+        callApi("home", JSONObject().put("force", force)) { r ->
+            loading = false
+            if (!r.optBoolean("ok")) {
+                val code = r.optString("code")
+                if (code == "verification_required") {
+                    needVerify = true
+                    verified = false
+                }
+                errorMsg = r.optString("error", "加载首页失败")
+                return@callApi
+            }
+            val d = r.optJSONObject("data") ?: return@callApi
+            verified = true
+            val secArr = d.optJSONArray("sections")
+            homeSections = buildList {
+                if (secArr != null) {
+                    for (i in 0 until secArr.length()) {
+                        val s = secArr.optJSONObject(i) ?: continue
+                        val its = parseCardArray(s.optJSONArray("items"))
+                        if (its.isNotEmpty()) add(MediaSection(s.optString("title"), its))
+                    }
+                }
+            }
+            val catArr = d.optJSONArray("categories")
+            homeCategories = buildList {
+                if (catArr != null) {
+                    for (i in 0 until catArr.length()) {
+                        val c = catArr.optJSONObject(i) ?: continue
+                        add(
+                            MediaCategory(
+                                label = c.optString("label"),
+                                genre = c.optString("genre"),
+                                sort = c.optString("sort"),
+                                query = c.optString("query"),
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun loadSearch(page: Int = 1, force: Boolean = false) {
+        loading = true
+        errorMsg = ""
+        needVerify = false
+        val filters = JSONObject().put("genre", searchGenre).put("sort", searchSort)
+        callApi(
+            "search",
+            JSONObject()
+                .put("query", searchQuery)
+                .put("page", page)
+                .put("filters", filters)
+                .put("force", force),
+        ) { r ->
+            loading = false
+            if (!r.optBoolean("ok")) {
+                if (r.optString("code") == "verification_required") {
+                    needVerify = true
+                    verified = false
+                }
+                errorMsg = r.optString("error", "搜索失败")
+                return@callApi
+            }
+            val d = r.optJSONObject("data") ?: return@callApi
+            searchItems = parseCardArray(d.optJSONArray("items"))
+            searchPage = d.optInt("page", page).coerceAtLeast(1)
+            searchTotalPages = d.optInt("total_pages", searchPage).coerceAtLeast(searchPage)
+            searchHasNext = d.optBoolean("has_next", searchPage < searchTotalPages)
+            d.optJSONObject("filters_schema")?.let { schema ->
+                schema.optJSONArray("genres")?.let { g ->
+                    genreChoices = List(g.length()) { g.optString(it) }.filter { it.isNotEmpty() }
+                }
+                schema.optJSONArray("sorts")?.let { s ->
+                    sortChoices = List(s.length()) { s.optString(it) }.filter { it.isNotEmpty() }
+                }
+            }
+        }
+    }
+
+    fun openDetail(id: String, queueOverride: List<MediaCardItem>? = null, queueMode: String = "sequential", autoLaunchPlayer: Boolean = false) {
+        detailId = id
+        detailData = null
+        detailError = ""
+        detailLoading = true
+        callApi("detail", JSONObject().put("media_id", id)) { r ->
+            detailLoading = false
+            if (!r.optBoolean("ok")) {
+                if (r.optString("code") == "verification_required") {
+                    needVerify = true
+                    verified = false
+                }
+                detailError = r.optString("error", "加载详情失败")
+                return@callApi
+            }
+            val d = r.optJSONObject("data")
+            detailData = d
+            if (autoLaunchPlayer && d != null) {
+                val streamsArr = d.optJSONArray("streams") ?: JSONArray()
+                if (streamsArr.length() == 0) {
+                    vm.toast("没有找到可播放的视频流")
+                    return@callApi
+                }
+                val qArr = JSONArray()
+                val qList = queueOverride ?: emptyList()
+                qList.forEach { qArr.put(it.toJson()) }
+                val qIdx = qList.indexOfFirst { it.id == id }.coerceAtLeast(0)
+                ctx.startActivity(
+                    PluginPlayerActivity.intent(
+                        ctx = ctx,
+                        pluginId = source.pluginId,
+                        sourceKey = source.key,
+                        mediaId = d.optString("id", id),
+                        title = d.optString("title"),
+                        cover = d.optString("cover"),
+                        watchUrl = d.optString("watch_url"),
+                        streamsJson = streamsArr.toString(),
+                        resumePos = d.optDouble("resume_pos", 0.0),
+                        queueJson = qArr.toString(),
+                        queueIndex = qIdx,
+                        queueMode = queueMode,
+                    )
+                )
+            }
+        }
+    }
+
+    fun startVerify() {
+        loading = true
+        errorMsg = ""
+        callApi("verify") { r ->
+            loading = false
+            if (r.optBoolean("ok")) {
+                val d = r.optJSONObject("data")
+                if (d?.optBoolean("verified") == true) {
+                    verified = true
+                    needVerify = false
+                    vm.toast("验证已保存")
+                    loadHome(force = true)
+                } else if (d?.optBoolean("cancelled") == true) {
+                    vm.toast("已取消验证")
+                }
+            } else {
+                errorMsg = r.optString("error", "验证失败")
+                vm.toast(errorMsg)
+            }
+        }
+    }
+
+    fun refreshStatusAndInit() {
+        loading = true
+        callApi("status") { r ->
+            loading = false
+            if (r.optBoolean("ok")) {
+                val d = r.optJSONObject("data") ?: JSONObject()
+                needAgeConfirm = d.optBoolean("adult") && !d.optBoolean("age_confirmed")
+                verified = d.optBoolean("verified")
+                statusDesc = d.optString("message")
+                loadLibrary()
+                if (!needAgeConfirm) {
+                    if (verified) loadHome() else needVerify = true
+                }
+            } else {
+                errorMsg = r.optString("error", "初始化插件页面失败")
+            }
+        }
+    }
+
+    fun submitDownload(items: List<MediaCardItem>, preferHeight: Int?, autoDownload: Boolean, favName: String = "") {
+        if (items.isEmpty()) return
+        val arr = JSONArray()
+        items.forEach { arr.put(it.toJson()) }
+        val args = JSONObject()
+            .put("items", arr)
+            .put("auto_download", autoDownload)
+        if (preferHeight != null && preferHeight > 0) args.put("prefer_height", preferHeight)
+        if (favName.isNotEmpty()) args.put("favorite_name", favName)
+        callApi("download", args) { r ->
+            if (r.optBoolean("ok")) {
+                val n = r.optJSONObject("data")?.optInt("submitted", items.size) ?: items.size
+                vm.toast(if (autoDownload) "已提交 $n 个视频到下载队列" else "已加入 $n 个视频到解析页")
+                multiSelect = false
+                selectedMap.clear()
+            } else {
+                vm.toast(r.optString("error", "提交下载失败"))
+            }
+        }
+    }
+
+    fun playList(sourceType: String, mode: String, favId: String = "") {
+        val args = JSONObject().put("source", sourceType).put("mode", mode)
+        if (favId.isNotEmpty()) args.put("favorite_id", favId)
+        callApi("queue_build", args) { r ->
+            if (!r.optBoolean("ok")) {
+                vm.toast(r.optString("error", "生成播放队列失败"))
+                return@callApi
+            }
+            val d = r.optJSONObject("data") ?: return@callApi
+            val qItems = parseCardArray(d.optJSONArray("items"))
+            if (qItems.isEmpty()) {
+                vm.toast("当前列表为空")
+                return@callApi
+            }
+            openDetail(qItems[0].id, queueOverride = qItems, queueMode = mode, autoLaunchPlayer = true)
+        }
+    }
+
+    val exportFavLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        callApi("library_action", JSONObject().put("action", "fav_export").put("payload", JSONObject())) { r ->
+            if (!r.optBoolean("ok")) {
+                vm.toast(r.optString("error", "导出失败"))
+                return@callApi
+            }
+            val text = r.optJSONObject("data")?.optString("json_text").orEmpty()
+            scope.launch(Dispatchers.IO) {
+                val ok = runCatching {
+                    ctx.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                    true
+                }.getOrDefault(false)
+                withContext(Dispatchers.Main) { vm.toast(if (ok) "收藏夹已导出" else "写入导出文件失败") }
+            }
+        }
+    }
+
+    val importFavLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            val text = runCatching {
+                ctx.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            }.getOrDefault("")
+            withContext(Dispatchers.Main) {
+                if (text.isBlank()) {
+                    vm.toast("无法读取备份文件")
+                    return@withContext
+                }
+                callApi(
+                    "library_action",
+                    JSONObject().put("action", "fav_import").put("payload", JSONObject().put("json_text", text)),
+                ) { r ->
+                    if (r.optBoolean("ok")) {
+                        r.optJSONObject("data")?.let(::applyLibrary)
+                        vm.toast("已导入收藏夹备份")
+                    } else {
+                        vm.toast(r.optString("error", "导入失败"))
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(source.pluginId, source.key) {
+        refreshStatusAndInit()
+    }
+
+    BackHandler(enabled = multiSelect || detailId != null) {
+        when {
+            multiSelect -> {
+                multiSelect = false
+                selectedMap.clear()
+            }
+            detailId != null -> {
+                detailId = null
+                detailData = null
+                loadLibrary()
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(P.bg).statusBarsPadding().navigationBarsPadding()) {
+        Column(Modifier.fillMaxSize()) {
+            // 顶部栏
+            TopBar(
+                title = if (detailId != null) "视频详情" else source.title,
+                onBack = {
+                    when {
+                        multiSelect -> {
+                            multiSelect = false
+                            selectedMap.clear()
+                        }
+                        detailId != null -> {
+                            detailId = null
+                            detailData = null
+                            loadLibrary()
+                        }
+                        else -> onBack()
+                    }
+                },
+            ) {
+                if (detailId == null && !needAgeConfirm) {
+                    if (tab in setOf("home", "search", "watchlist", "favorites", "history")) {
+                        TextButton(onClick = {
+                            multiSelect = !multiSelect
+                            if (!multiSelect) selectedMap.clear()
+                        }) {
+                            Text(if (multiSelect) "完成" else "多选", color = P.accent, fontSize = 14.sp)
+                        }
+                    }
+                    RoundIcon(LineIcons.Refresh, onClick = {
+                        when (tab) {
+                            "home" -> loadHome(force = true)
+                            "search" -> loadSearch(searchPage, force = true)
+                            else -> loadLibrary()
+                        }
+                    })
+                }
+            }
+
+            // 年龄确认闸门
+            if (needAgeConfirm) {
+                Column(
+                    Modifier.fillMaxSize().padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    CardBox {
+                        Text("18+ 成人内容提示", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "本插件访问的站点包含成人内容。请确认你已年满 18 周岁，并遵守当地法律法规与目标站点规则。",
+                            fontSize = 14.sp,
+                            color = P.text2,
+                            lineHeight = 20.sp,
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            PrimaryButton("我已满 18 岁，继续") {
+                                callApi("confirm_age") { r ->
+                                    if (r.optBoolean("ok")) {
+                                        needAgeConfirm = false
+                                        if (verified) loadHome() else needVerify = true
+                                    }
+                                }
+                            }
+                            OutlineButton("返回") { onBack() }
+                        }
+                    }
+                }
+                return@Column
+            }
+
+            // 详情子视图
+            if (detailId != null) {
+                DetailContent(
+                    pluginId = source.pluginId,
+                    sourceKey = source.key,
+                    loading = detailLoading,
+                    error = detailError,
+                    data = detailData,
+                    onRetry = { openDetail(detailId!!) },
+                    onVerify = { startVerify() },
+                    onPlay = { d ->
+                        val streamsArr = d.optJSONArray("streams") ?: JSONArray()
+                        if (streamsArr.length() == 0) {
+                            vm.toast("未找到可播放视频流")
+                        } else {
+                            ctx.startActivity(
+                                PluginPlayerActivity.intent(
+                                    ctx = ctx,
+                                    pluginId = source.pluginId,
+                                    sourceKey = source.key,
+                                    mediaId = d.optString("id"),
+                                    title = d.optString("title"),
+                                    cover = d.optString("cover"),
+                                    watchUrl = d.optString("watch_url"),
+                                    streamsJson = streamsArr.toString(),
+                                    resumePos = d.optDouble("resume_pos", 0.0),
+                                )
+                            )
+                        }
+                    },
+                    onExternal = { url -> PluginHostBridge.open_external(source.pluginId, url) },
+                    onDownload = { card, height, auto -> submitDownload(listOf(card), height, auto) },
+                    onToggleWatchlist = { card, inList ->
+                        val act = if (inList) "watchlist_remove" else "watchlist_add"
+                        val payload = if (inList) JSONObject().put("ids", JSONArray().put(card.id))
+                        else JSONObject().put("items", JSONArray().put(card.toJson()))
+                        callApi("library_action", JSONObject().put("action", act).put("payload", payload)) { r ->
+                            if (r.optBoolean("ok")) {
+                                r.optJSONObject("data")?.let(::applyLibrary)
+                                detailData?.put("in_watchlist", !inList)
+                                vm.toast(if (inList) "已移出观看列表" else "已加入观看列表")
+                            }
+                        }
+                    },
+                    onPickFavorites = { card -> favPickerItems = listOf(card) },
+                    onTagClick = { tag ->
+                        detailId = null
+                        detailData = null
+                        searchQuery = tag
+                        searchGenre = ""
+                        tab = "search"
+                        loadSearch(1)
+                    },
+                    onOpenRelated = { relId -> openDetail(relId) },
+                )
+                return@Column
+            }
+
+            // 顶部分页胶囊栏
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val tabs = listOf(
+                    "home" to "首页",
+                    "search" to "搜索",
+                    "watchlist" to "列表(${watchlist.size})",
+                    "favorites" to "收藏夹",
+                    "history" to "历史",
+                    "manage" to "管理",
+                )
+                tabs.forEach { (key, label) ->
+                    val active = tab == key
+                    Text(
+                        label,
+                        fontSize = 13.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (active) P.onPrimary else P.text2,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (active) P.primary else P.chip)
+                            .clickable {
+                                tab = key
+                                multiSelect = false
+                                selectedMap.clear()
+                                if (key == "home" && homeSections.isEmpty() && verified) loadHome()
+                                if (key == "search" && searchItems.isEmpty() && verified) loadSearch(1)
+                                if (key in setOf("watchlist", "favorites", "history", "manage")) loadLibrary()
+                            }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    )
+                }
+            }
+
+            // 需要验证引导卡片
+            if (needVerify && tab in setOf("home", "search")) {
+                Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+                    CardBox {
+                        Text("需要先完成站点验证", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            errorMsg.ifBlank { "请点击下方按钮在内置浏览器中通过站点人机验证，看到页面内容后点右上角「完成」。" },
+                            fontSize = 13.sp,
+                            color = P.text2,
+                            lineHeight = 19.sp,
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        PrimaryButton("打开验证页面", icon = LineIcons.Globe, onClick = { startVerify() })
+                    }
+                }
+                return@Column
+            }
+
+            // 主内容区
+            val contentBottomPad = if (multiSelect) 96.dp else 20.dp
+            when (tab) {
+                "home" -> {
+                    if (loading && homeSections.isEmpty()) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = P.brand) }
+                    } else if (errorMsg.isNotEmpty() && homeSections.isEmpty()) {
+                        ErrorCard(errorMsg, onRetry = { loadHome(true) }, onVerify = { startVerify() })
+                    } else {
+                        LazyColumn(
+                            Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = contentBottomPad),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            if (homeCategories.isNotEmpty()) {
+                                item {
+                                    Row(
+                                        Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        homeCategories.forEach { cat ->
+                                            Text(
+                                                cat.label,
+                                                fontSize = 12.sp,
+                                                color = P.text,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(P.surface)
+                                                    .border(1.dp, P.border, RoundedCornerShape(10.dp))
+                                                    .clickable {
+                                                        searchQuery = cat.query
+                                                        searchGenre = cat.genre
+                                                        searchSort = cat.sort
+                                                        tab = "search"
+                                                        loadSearch(1)
+                                                    }
+                                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            homeSections.forEach { sec ->
+                                item(key = "sec-${sec.title}") {
+                                    Text(sec.title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                                }
+                                items(sec.items.chunked(2), key = { row -> "h-${sec.title}-${row.joinToString("-") { it.id }}" }) { pair ->
+                                    CardPairRow(
+                                        pair = pair,
+                                        pluginId = source.pluginId,
+                                        sourceKey = source.key,
+                                        multiSelect = multiSelect,
+                                        selectedIds = selectedMap.keys,
+                                        onCardClick = { c ->
+                                            if (multiSelect) toggleSelect(selectedMap, c) else openDetail(c.id)
+                                        },
+                                        onCardLongClick = { c ->
+                                            multiSelect = true
+                                            selectedMap[c.id] = c
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                "search" -> {
+                    Column(Modifier.fillMaxSize()) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = { Text("输入关键词或标签", fontSize = 14.sp) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(onSearch = { loadSearch(1) }),
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                            )
+                            PrimaryButton("搜索") { loadSearch(1) }
+                        }
+                        if (genreChoices.isNotEmpty() || sortChoices.isNotEmpty()) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (searchGenre.isNotEmpty()) {
+                                    FilterChipTag("类型：$searchGenre ×", active = true) {
+                                        searchGenre = ""
+                                        loadSearch(1)
+                                    }
+                                }
+                                genreChoices.take(8).forEach { g ->
+                                    if (g != searchGenre) {
+                                        FilterChipTag(g, active = false) {
+                                            searchGenre = g
+                                            loadSearch(1)
+                                        }
+                                    }
+                                }
+                                sortChoices.forEach { s ->
+                                    FilterChipTag(s, active = s == searchSort) {
+                                        searchSort = if (searchSort == s) "" else s
+                                        loadSearch(1)
+                                    }
+                                }
+                            }
+                        }
+                        if (loading) {
+                            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(color = P.brand)
+                            }
+                        } else if (errorMsg.isNotEmpty() && searchItems.isEmpty()) {
+                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                ErrorCard(errorMsg, onRetry = { loadSearch(searchPage, true) }, onVerify = { startVerify() })
+                            }
+                        } else {
+                            LazyColumn(
+                                Modifier.weight(1f).fillMaxWidth(),
+                                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = contentBottomPad),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                items(searchItems.chunked(2), key = { row -> "s-${row.joinToString("-") { it.id }}" }) { pair ->
+                                    CardPairRow(
+                                        pair = pair,
+                                        pluginId = source.pluginId,
+                                        sourceKey = source.key,
+                                        multiSelect = multiSelect,
+                                        selectedIds = selectedMap.keys,
+                                        onCardClick = { c ->
+                                            if (multiSelect) toggleSelect(selectedMap, c) else openDetail(c.id)
+                                        },
+                                        onCardLongClick = { c ->
+                                            multiSelect = true
+                                            selectedMap[c.id] = c
+                                        },
+                                    )
+                                }
+                                // 翻页与指定页跳转条
+                                item {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        OutlineButton("上一页", onClick = { if (searchPage > 1) loadSearch(searchPage - 1) })
+                                        Spacer(Modifier.width(10.dp))
+                                        Text(
+                                            "第 $searchPage / $searchTotalPages 页（点此跳转）",
+                                            fontSize = 13.sp,
+                                            color = P.accent,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    pageJumpInput = searchPage.toString()
+                                                    showPageJump = true
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        )
+                                        Spacer(Modifier.width(10.dp))
+                                        OutlineButton("下一页", onClick = { if (searchHasNext || searchPage < searchTotalPages) loadSearch(searchPage + 1) })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                "watchlist" -> {
+                    Column(Modifier.fillMaxSize()) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            PrimaryButton("▶ 顺序播放", enabled = watchlist.isNotEmpty()) { playList("watchlist", "sequential") }
+                            OutlineButton("随机播放") { playList("watchlist", "shuffle") }
+                            Spacer(Modifier.weight(1f))
+                            if (watchlist.isNotEmpty()) {
+                                TextButton(onClick = {
+                                    callApi("library_action", JSONObject().put("action", "watchlist_clear").put("payload", JSONObject())) { r ->
+                                        if (r.optBoolean("ok")) r.optJSONObject("data")?.let(::applyLibrary)
+                                    }
+                                }) { Text("清空", color = P.err, fontSize = 13.sp) }
+                            }
+                        }
+                        LibraryGrid(
+                            items = watchlist,
+                            emptyText = "观看列表为空，可在详情页或长按多选添加视频。",
+                            pluginId = source.pluginId,
+                            sourceKey = source.key,
+                            multiSelect = multiSelect,
+                            selectedMap = selectedMap,
+                            bottomPad = contentBottomPad,
+                            onOpen = { openDetail(it.id, queueOverride = watchlist, queueMode = "sequential") },
+                            onLongPress = { multiSelect = true; selectedMap[it.id] = it },
+                        )
+                    }
+                }
+
+                "favorites" -> {
+                    val activeFav = favorites.firstOrNull { it.id == activeFavId } ?: favorites.firstOrNull()
+                    Column(Modifier.fillMaxSize()) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            favorites.forEach { f ->
+                                val sel = f.id == activeFav?.id
+                                Text(
+                                    "${f.name} (${f.items.size})",
+                                    fontSize = 13.sp,
+                                    color = if (sel) P.onAccent else P.text,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(if (sel) P.accent else P.surface)
+                                        .border(1.dp, if (sel) P.accent else P.border, CircleShape)
+                                        .clickable { activeFavId = f.id }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
+                            Text(
+                                "+ 新建",
+                                fontSize = 13.sp,
+                                color = P.accent,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .border(1.dp, P.accent, CircleShape)
+                                    .clickable { newFavName = ""; showCreateFav = true }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                        if (activeFav != null) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                PrimaryButton("▶ 顺序播放", enabled = activeFav.items.isNotEmpty()) {
+                                    playList("favorite", "sequential", activeFav.id)
+                                }
+                                OutlineButton("随机播放") {
+                                    playList("favorite", "shuffle", activeFav.id)
+                                }
+                                OutlineButton("重命名") {
+                                    renameFavTarget = activeFav
+                                    renameFavInput = activeFav.name
+                                }
+                                if (favorites.size > 1) {
+                                    TextButton(onClick = {
+                                        callApi(
+                                            "library_action",
+                                            JSONObject().put("action", "fav_delete")
+                                                .put("payload", JSONObject().put("favorite_id", activeFav.id)),
+                                        ) { r ->
+                                            if (r.optBoolean("ok")) {
+                                                r.optJSONObject("data")?.let(::applyLibrary)
+                                                vm.toast("已删除收藏夹")
+                                            }
+                                        }
+                                    }) { Text("删除", color = P.err, fontSize = 13.sp) }
+                                }
+                                TextButton(onClick = { exportFavLauncher.launch("plugin-favorites.json") }) {
+                                    Text("导出", color = P.text2, fontSize = 13.sp)
+                                }
+                                TextButton(onClick = { importFavLauncher.launch(arrayOf("application/json", "*/*")) }) {
+                                    Text("导入", color = P.text2, fontSize = 13.sp)
+                                }
+                            }
+                            LibraryGrid(
+                                items = activeFav.items,
+                                emptyText = "收藏夹「${activeFav.name}」还没有视频。",
+                                pluginId = source.pluginId,
+                                sourceKey = source.key,
+                                multiSelect = multiSelect,
+                                selectedMap = selectedMap,
+                                bottomPad = contentBottomPad,
+                                onOpen = { openDetail(it.id, queueOverride = activeFav.items, queueMode = "sequential") },
+                                onLongPress = { multiSelect = true; selectedMap[it.id] = it },
+                            )
+                        }
+                    }
+                }
+
+                "history" -> {
+                    Column(Modifier.fillMaxSize()) {
+                        if (historyList.isNotEmpty()) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                TextButton(onClick = {
+                                    callApi("library_action", JSONObject().put("action", "history_clear").put("payload", JSONObject())) { r ->
+                                        if (r.optBoolean("ok")) r.optJSONObject("data")?.let(::applyLibrary)
+                                    }
+                                }) { Text("清空历史", color = P.err, fontSize = 13.sp) }
+                            }
+                        }
+                        LibraryGrid(
+                            items = historyList,
+                            emptyText = "暂无观看历史，使用内置播放器播放后会自动记录进度。",
+                            pluginId = source.pluginId,
+                            sourceKey = source.key,
+                            multiSelect = multiSelect,
+                            selectedMap = selectedMap,
+                            bottomPad = contentBottomPad,
+                            onOpen = { openDetail(it.id) },
+                            onLongPress = { multiSelect = true; selectedMap[it.id] = it },
+                        )
+                    }
+                }
+
+                "manage" -> {
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        CardBox {
+                            Text("独立下载目录", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "下载的视频将保存在宿主下载目录下的指定子目录中（当前位置：${Storage.describe(ctx)}/${downloadSubfolder.ifBlank { "默认" }}）。",
+                                fontSize = 12.sp,
+                                color = P.text3,
+                                lineHeight = 18.sp,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            OutlinedTextField(
+                                value = downloadSubfolder,
+                                onValueChange = { downloadSubfolder = it },
+                                label = { Text("子目录名称（留空则直接存到根目录）") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("按收藏夹再分一层子目录", fontSize = 14.sp, color = P.text)
+                                    Text("从收藏夹批量下载时自动存到 <子目录>/<收藏夹名>/", fontSize = 12.sp, color = P.text3)
+                                }
+                                Switch(checked = perFavSubfolder, onCheckedChange = { perFavSubfolder = it })
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            PrimaryButton("保存下载目录设置") {
+                                callApi(
+                                    "library_action",
+                                    JSONObject().put("action", "save_settings").put(
+                                        "payload",
+                                        JSONObject()
+                                            .put("download_subfolder", downloadSubfolder.trim())
+                                            .put("per_favorite_subfolder", perFavSubfolder),
+                                    ),
+                                ) { r ->
+                                    if (r.optBoolean("ok")) {
+                                        r.optJSONObject("data")?.let(::applyLibrary)
+                                        vm.toast("已保存下载目录设置")
+                                    } else {
+                                        vm.toast(r.optString("error", "保存失败"))
+                                    }
+                                }
+                            }
+                        }
+
+                        CardBox {
+                            Text("验证会话与缓存", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                statusDesc.ifBlank { if (verified) "当前验证会话有效" else "尚未验证站点会话" },
+                                fontSize = 13.sp,
+                                color = if (verified) P.ok else P.text3,
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PrimaryButton("重新验证站点", icon = LineIcons.Globe) { startVerify() }
+                                OutlineButton("清理图片与页面缓存") {
+                                    PluginThumbCache.clear()
+                                    callApi("library_action", JSONObject().put("action", "clear_cache").put("payload", JSONObject())) {
+                                        vm.toast("缓存已清理")
+                                    }
+                                }
+                                OutlineButton("清除验证会话", color = P.err) {
+                                    callApi("clear_session") {
+                                        verified = false
+                                        needVerify = true
+                                        vm.toast("已清除本地验证会话")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 底部悬浮多选批量操作栏（不挤压列表布局）
+        if (multiSelect && detailId == null) {
+            val activeItems = when (tab) {
+                "home" -> homeSections.flatMap { it.items }
+                "search" -> searchItems
+                "watchlist" -> watchlist
+                "favorites" -> favorites.firstOrNull { it.id == activeFavId }?.items.orEmpty()
+                "history" -> historyList
+                else -> emptyList()
+            }
+            val picked = selectedMap.values.toList()
+            val curFavName = if (tab == "favorites") favorites.firstOrNull { it.id == activeFavId }?.name.orEmpty() else ""
+
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(18.dp),
+                color = P.surface,
+                border = BorderStroke(1.dp, P.borderStrong),
+                shadowElevation = 8.dp,
+            ) {
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("已选 ${picked.size} 项", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = P.text, modifier = Modifier.weight(1f))
+                        TextButton(onClick = {
+                            if (selectedMap.size >= activeItems.size) selectedMap.clear()
+                            else activeItems.forEach { selectedMap[it.id] = it }
+                        }) {
+                            Text(if (selectedMap.size >= activeItems.size && activeItems.isNotEmpty()) "全不选" else "全选", fontSize = 13.sp, color = P.accent)
+                        }
+                        TextButton(onClick = { multiSelect = false; selectedMap.clear() }) {
+                            Text("取消", fontSize = 13.sp, color = P.text3)
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box {
+                            PrimaryButton("批量下载", enabled = picked.isNotEmpty()) { showBatchDownloadMenu = true }
+                            DropdownMenu(showBatchDownloadMenu, { showBatchDownloadMenu = false }) {
+                                listOf("最高画质" to 0, "1080p" to 1080, "720p" to 720, "480p" to 480).forEach { (label, h) ->
+                                    DropdownMenuItem(
+                                        text = { Text("下载 $label") },
+                                        onClick = {
+                                            showBatchDownloadMenu = false
+                                            submitDownload(picked, if (h > 0) h else null, autoDownload = true, favName = curFavName)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        OutlineButton("加入解析") { submitDownload(picked, null, autoDownload = false, favName = curFavName) }
+                        OutlineButton("加入列表") {
+                            val arr = JSONArray()
+                            picked.forEach { arr.put(it.toJson()) }
+                            callApi("library_action", JSONObject().put("action", "watchlist_add").put("payload", JSONObject().put("items", arr))) { r ->
+                                if (r.optBoolean("ok")) {
+                                    r.optJSONObject("data")?.let(::applyLibrary)
+                                    vm.toast("已加入 ${picked.size} 项到观看列表")
+                                    multiSelect = false
+                                    selectedMap.clear()
+                                }
+                            }
+                        }
+                        OutlineButton("收藏夹") { if (picked.isNotEmpty()) favPickerItems = picked }
+                        if (tab in setOf("watchlist", "favorites", "history") && picked.isNotEmpty()) {
+                            OutlineButton("移除", color = P.err) {
+                                val ids = JSONArray()
+                                picked.forEach { ids.put(it.id) }
+                                val act = when (tab) {
+                                    "watchlist" -> "watchlist_remove"
+                                    "favorites" -> "fav_remove"
+                                    else -> "history_remove"
+                                }
+                                val payload = JSONObject().put("ids", ids)
+                                if (tab == "favorites") payload.put("favorite_id", activeFavId)
+                                callApi("library_action", JSONObject().put("action", act).put("payload", payload)) { r ->
+                                    if (r.optBoolean("ok")) {
+                                        r.optJSONObject("data")?.let(::applyLibrary)
+                                        multiSelect = false
+                                        selectedMap.clear()
+                                        vm.toast("已移除 ${picked.size} 项")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 指定页跳转弹窗
+    if (showPageJump) {
+        PluginAlertDialog(
+            title = "跳转到指定页",
+            body = "请输入页码（1 ~ $searchTotalPages）：",
+            confirm = "跳转",
+            dismiss = "取消",
+            extra = {
+                OutlinedTextField(
+                    value = pageJumpInput,
+                    onValueChange = { pageJumpInput = it.filter(Char::isDigit) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                )
+            },
+            onConfirm = {
+                val p = pageJumpInput.toIntOrNull()?.coerceIn(1, searchTotalPages.coerceAtLeast(1)) ?: searchPage
+                showPageJump = false
+                loadSearch(p)
+            },
+            onDismiss = { showPageJump = false },
+        )
+    }
+
+    // 新建收藏夹弹窗
+    if (showCreateFav) {
+        PluginAlertDialog(
+            title = "新建收藏夹",
+            body = "请输入收藏夹名称：",
+            confirm = "创建",
+            dismiss = "取消",
+            extra = {
+                OutlinedTextField(
+                    value = newFavName,
+                    onValueChange = { newFavName = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                )
+            },
+            onConfirm = {
+                val n = newFavName.trim()
+                showCreateFav = false
+                if (n.isNotEmpty()) {
+                    callApi("library_action", JSONObject().put("action", "fav_create").put("payload", JSONObject().put("name", n))) { r ->
+                        if (r.optBoolean("ok")) {
+                            r.optJSONObject("data")?.let(::applyLibrary)
+                            vm.toast("已新建收藏夹「$n」")
+                        }
+                    }
+                }
+            },
+            onDismiss = { showCreateFav = false },
+        )
+    }
+
+    // 重命名收藏夹弹窗
+    renameFavTarget?.let { target ->
+        PluginAlertDialog(
+            title = "重命名收藏夹",
+            body = "输入新的名称：",
+            confirm = "保存",
+            dismiss = "取消",
+            extra = {
+                OutlinedTextField(
+                    value = renameFavInput,
+                    onValueChange = { renameFavInput = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                )
+            },
+            onConfirm = {
+                val n = renameFavInput.trim()
+                val fid = target.id
+                renameFavTarget = null
+                if (n.isNotEmpty()) {
+                    callApi(
+                        "library_action",
+                        JSONObject().put("action", "fav_rename").put("payload", JSONObject().put("favorite_id", fid).put("name", n)),
+                    ) { r ->
+                        if (r.optBoolean("ok")) {
+                            r.optJSONObject("data")?.let(::applyLibrary)
+                            vm.toast("已重命名为「$n」")
+                        }
+                    }
+                }
+            },
+            onDismiss = { renameFavTarget = null },
+        )
+    }
+
+    // 加入收藏夹选择弹窗
+    favPickerItems?.let { targetItems ->
+        val checked = remember(targetItems) { mutableStateListOf<String>() }
+        LaunchedEffect(targetItems) {
+            if (targetItems.size == 1) {
+                val id = targetItems[0].id
+                favorites.forEach { f -> if (f.items.any { it.id == id }) checked.add(f.id) }
+            } else if (favorites.isNotEmpty()) {
+                checked.add(favorites[0].id)
+            }
+        }
+        PluginAlertDialog(
+            title = "选择收藏夹（${targetItems.size} 项）",
+            body = "勾选要加入的收藏夹：",
+            confirm = "确定",
+            dismiss = "取消",
+            extra = {
+                Column(Modifier.padding(top = 6.dp)) {
+                    favorites.forEach { f ->
+                        val isOn = f.id in checked
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { if (isOn) checked.remove(f.id) else checked.add(f.id) }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked = isOn, onCheckedChange = { if (it) checked.add(f.id) else checked.remove(f.id) })
+                            Text("${f.name} (${f.items.size})", fontSize = 14.sp, color = P.text)
+                        }
+                    }
+                }
+            },
+            onConfirm = {
+                val itemsArr = JSONArray()
+                targetItems.forEach { itemsArr.put(it.toJson()) }
+                val favIdsArr = JSONArray()
+                checked.forEach { favIdsArr.put(it) }
+                favPickerItems = null
+                callApi(
+                    "library_action",
+                    JSONObject().put("action", "fav_add").put(
+                        "payload",
+                        JSONObject().put("favorite_ids", favIdsArr).put("items", itemsArr),
+                    ),
+                ) { r ->
+                    if (r.optBoolean("ok")) {
+                        r.optJSONObject("data")?.let(::applyLibrary)
+                        vm.toast("已更新收藏夹")
+                        multiSelect = false
+                        selectedMap.clear()
+                    }
+                }
+            },
+            onDismiss = { favPickerItems = null },
+        )
+    }
+}
+
+private fun toggleSelect(map: MutableMap<String, MediaCardItem>, item: MediaCardItem) {
+    if (item.id in map) map.remove(item.id) else map[item.id] = item
+}
+
+@Composable
+private fun FilterChipTag(text: String, active: Boolean, onClick: () -> Unit) {
+    Text(
+        text,
+        fontSize = 12.sp,
+        color = if (active) P.onAccent else P.text2,
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (active) P.accent else P.chip)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    )
+}
+
+@Composable
+private fun ErrorCard(msg: String, onRetry: () -> Unit, onVerify: () -> Unit) {
+    Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+        CardBox {
+            Text("加载失败", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.err)
+            Spacer(Modifier.height(6.dp))
+            Text(msg, fontSize = 13.sp, color = P.text2, lineHeight = 19.sp)
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PrimaryButton("重试", onClick = onRetry)
+                OutlineButton("重新验证", onClick = onVerify)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryGrid(
+    items: List<MediaCardItem>,
+    emptyText: String,
+    pluginId: String,
+    sourceKey: String,
+    multiSelect: Boolean,
+    selectedMap: MutableMap<String, MediaCardItem>,
+    bottomPad: androidx.compose.ui.unit.Dp,
+    onOpen: (MediaCardItem) -> Unit,
+    onLongPress: (MediaCardItem) -> Unit,
+) {
+    if (items.isEmpty()) {
+        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+            Text(emptyText, fontSize = 14.sp, color = P.text3)
+        }
+        return
+    }
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = bottomPad),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        items(items.chunked(2), key = { row -> "lib-${row.joinToString("-") { it.id }}" }) { pair ->
+            CardPairRow(
+                pair = pair,
+                pluginId = pluginId,
+                sourceKey = sourceKey,
+                multiSelect = multiSelect,
+                selectedIds = selectedMap.keys,
+                onCardClick = { c ->
+                    if (multiSelect) toggleSelect(selectedMap, c) else onOpen(c)
+                },
+                onCardLongClick = onLongPress,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CardPairRow(
+    pair: List<MediaCardItem>,
+    pluginId: String,
+    sourceKey: String,
+    multiSelect: Boolean,
+    selectedIds: Set<String>,
+    onCardClick: (MediaCardItem) -> Unit,
+    onCardLongClick: (MediaCardItem) -> Unit,
+) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        pair.forEach { card ->
+            MediaCardView(
+                card = card,
+                pluginId = pluginId,
+                sourceKey = sourceKey,
+                multiSelect = multiSelect,
+                selected = card.id in selectedIds,
+                modifier = Modifier.weight(1f),
+                onClick = { onCardClick(card) },
+                onLongClick = { onCardLongClick(card) },
+            )
+        }
+        if (pair.size == 1) Spacer(Modifier.weight(1f))
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MediaCardView(
+    card: MediaCardItem,
+    pluginId: String,
+    sourceKey: String,
+    multiSelect: Boolean,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = P.surface,
+        border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) P.accent else P.border),
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+    ) {
+        Column {
+            Box(Modifier.fillMaxWidth().aspectRatio(16f / 10f).background(P.subtle)) {
+                PluginThumb(pluginId, sourceKey, card.cover, Modifier.fillMaxSize())
+                if (card.duration.isNotEmpty()) {
+                    Text(
+                        card.duration,
+                        fontSize = 10.sp,
+                        color = Color.White,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color.Black.copy(alpha = 0.7f))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+                if (multiSelect) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopStart)
+                            .padding(7.dp)
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(if (selected) P.accent else Color.Black.copy(alpha = 0.45f))
+                            .border(1.5.dp, Color.White, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (selected) LIcon(LineIcons.Check, Color.White, 13.dp)
+                    }
+                }
+            }
+            Column(Modifier.padding(9.dp)) {
+                Text(
+                    card.title,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = P.text,
+                    maxLines = 2,
+                    minLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    lineHeight = 17.sp,
+                )
+                val sub = card.progressText.ifBlank { card.subtitle }
+                if (sub.isNotEmpty()) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(sub, fontSize = 11.sp, color = P.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PluginThumb(pluginId: String, sourceKey: String, url: String, modifier: Modifier = Modifier) {
+    val cacheKey = "$pluginId:$sourceKey:$url"
+    var bmp by remember(cacheKey) { mutableStateOf(PluginThumbCache.get(cacheKey)) }
+    LaunchedEffect(cacheKey) {
+        if (bmp != null || url.isBlank()) return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                val bytes = PyBridge.pluginsMediaImage(pluginId, sourceKey, url)
+                if (bytes.isNotEmpty()) BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() else null
+            }.getOrNull()
+        }
+        if (loaded != null) {
+            PluginThumbCache.put(cacheKey, loaded)
+            bmp = loaded
+        }
+    }
+    if (bmp != null) {
+        Image(
+            bitmap = bmp!!,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier,
+        )
+    } else {
+        Box(modifier.background(P.subtle), contentAlignment = Alignment.Center) {
+            LIcon(LineIcons.Film, P.text4, 24.dp)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DetailContent(
+    pluginId: String,
+    sourceKey: String,
+    loading: Boolean,
+    error: String,
+    data: JSONObject?,
+    onRetry: () -> Unit,
+    onVerify: () -> Unit,
+    onPlay: (JSONObject) -> Unit,
+    onExternal: (String) -> Unit,
+    onDownload: (MediaCardItem, Int?, Boolean) -> Unit,
+    onToggleWatchlist: (MediaCardItem, Boolean) -> Unit,
+    onPickFavorites: (MediaCardItem) -> Unit,
+    onTagClick: (String) -> Unit,
+    onOpenRelated: (String) -> Unit,
+) {
+    if (loading) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = P.brand) }
+        return
+    }
+    if (error.isNotEmpty() || data == null) {
+        ErrorCard(error.ifBlank { "加载详情失败" }, onRetry = onRetry, onVerify = onVerify)
+        return
+    }
+
+    val card = MediaCardItem(
+        id = data.optString("id"),
+        title = data.optString("title"),
+        cover = data.optString("cover"),
+        subtitle = data.optString("author"),
+        duration = data.optString("duration"),
+        watchUrl = data.optString("watch_url"),
+    )
+    val inWatchlist = data.optBoolean("in_watchlist")
+    val resumePos = data.optDouble("resume_pos", 0.0)
+    val streamsArr = data.optJSONArray("streams") ?: JSONArray()
+    val tagsArr = data.optJSONArray("tags") ?: JSONArray()
+    val related = parseCardArray(data.optJSONArray("related"))
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // 封面 + 居中播放三角（点击进入内置播放器，手动起播）
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color.Black)
+                .clickable { onPlay(data) },
+        ) {
+            PluginThumb(pluginId, sourceKey, card.cover, Modifier.fillMaxSize())
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.25f)))
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .size(64.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.62f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                LIcon(LineIcons.Play, Color.White, 30.dp)
+            }
+            if (resumePos >= 3.0) {
+                val m = (resumePos.toInt()) / 60
+                val s = (resumePos.toInt()) % 60
+                Text(
+                    "上次看到 %02d:%02d".format(m, s),
+                    fontSize = 11.sp,
+                    color = Color.White,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
+        }
+
+        Text(card.title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = P.text, lineHeight = 24.sp)
+        val author = data.optString("author")
+        if (author.isNotEmpty()) {
+            Text(author, fontSize = 13.sp, color = P.text3)
+        }
+
+        // 操作按钮
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            PrimaryButton("内置播放", icon = LineIcons.Play) { onPlay(data) }
+            if (streamsArr.length() > 0) {
+                val firstUrl = streamsArr.optJSONObject(0)?.optString("url").orEmpty()
+                if (firstUrl.isNotEmpty()) OutlineButton("外部播放", icon = LineIcons.External) { onExternal(firstUrl) }
+            }
+            OutlineButton(if (inWatchlist) "移出列表" else "加入列表") { onToggleWatchlist(card, inWatchlist) }
+            OutlineButton("收藏夹", icon = LineIcons.Star) { onPickFavorites(card) }
+        }
+
+        // 清晰度下载区
+        CardBox {
+            Text("原生下载", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+            Spacer(Modifier.height(8.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (i in 0 until streamsArr.length()) {
+                    val s = streamsArr.optJSONObject(i) ?: continue
+                    val h = s.optInt("height", 0)
+                    val label = s.optString("label").ifBlank { if (h > 0) "${h}p" else "默认" }
+                    PrimaryButton("下载 $label", icon = LineIcons.Download) {
+                        onDownload(card, if (h > 0) h else null, true)
+                    }
+                }
+                OutlineButton("加入解析") { onDownload(card, null, false) }
+            }
+        }
+
+        val desc = data.optString("description")
+        if (desc.isNotEmpty()) {
+            CardBox {
+                Text("简介", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                Spacer(Modifier.height(4.dp))
+                Text(desc, fontSize = 13.sp, color = P.text2, lineHeight = 19.sp)
+            }
+        }
+
+        if (tagsArr.length() > 0) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (i in 0 until tagsArr.length()) {
+                    val t = tagsArr.optString(i).trim()
+                    if (t.isNotEmpty()) {
+                        FilterChipTag(t, active = false) { onTagClick(t) }
+                    }
+                }
+            }
+        }
+
+        if (related.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Text("相关推荐", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+            related.chunked(2).forEach { pair ->
+                CardPairRow(
+                    pair = pair,
+                    pluginId = pluginId,
+                    sourceKey = sourceKey,
+                    multiSelect = false,
+                    selectedIds = emptySet(),
+                    onCardClick = { onOpenRelated(it.id) },
+                    onCardLongClick = {},
+                )
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
