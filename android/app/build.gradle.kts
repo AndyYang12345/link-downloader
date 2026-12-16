@@ -14,8 +14,8 @@ android {
         applicationId = "com.videodl.plugin"      // 与原作者 com.videodl.app 共存，避免签名冲突
         minSdk = 29                 // Android 10+：可以免权限写入「下载」文件夹
         targetSdk = 36
-        versionCode = 22
-        versionName = "2.8.1-plugin.4"
+        versionCode = 23
+        versionName = "2.8.1-plugin.5"
         ndk {
             abiFilters += listOf("arm64-v8a")     // 手机基本都是 arm64，只打这一种，安装包小一半
         }

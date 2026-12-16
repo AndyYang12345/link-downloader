@@ -117,6 +117,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           name: LinkDownloader-Android-Plugin-APK
@@ -134,8 +136,14 @@ jobs:
             echo '找不到 APK 产物'
             exit 1
           fi
+          notes_file="发布说明/${tag#v}.md"
+          if [ -f "$notes_file" ]; then
+            notes_args=(--notes-file "$notes_file")
+          else
+            notes_args=(--generate-notes)
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${apks[@]}" --clobber
           else
-            gh release create "$tag" "${apks[@]}" --title "$tag" --generate-notes
+            gh release create "$tag" "${apks[@]}" --title "$tag" "${notes_args[@]}"
           fi
