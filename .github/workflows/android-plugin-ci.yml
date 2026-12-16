@@ -66,14 +66,23 @@ jobs:
 
       - name: 使用 Gradle 构建 Release APK
         working-directory: android
-        env:
-          CHAQUOPY_BUILD_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: |
           set -euo pipefail
           export CHAQUOPY_BUILD_PYTHON="$(which python3.13 || which python3)"
           echo "CHAQUOPY_BUILD_PYTHON=$CHAQUOPY_BUILD_PYTHON"
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          set +e
+          ./gradlew :app:assembleRelease --no-daemon > /tmp/gradle.log 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "=== Gradle 编译错误摘要 ==="
+            grep -nE "^e: |FAILURE:|What went wrong|Caused by:|Execution failed" /tmp/gradle.log | tail -n 80 || true
+            echo "=== Gradle 日志末尾 ==="
+            tail -n 60 /tmp/gradle.log
+            exit "$rc"
+          fi
+          tail -n 30 /tmp/gradle.log
 
       - name: 整理 APK 产物
         run: |

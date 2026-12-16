@@ -537,7 +537,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 }
             }
 
-            // 年龄确认闸门
+            // 年龄确认闸门 / 详情子视图 / 主分页内容（避免在 @Composable lambda 里使用非局部 return）
             if (needAgeConfirm) {
                 Column(
                     Modifier.fillMaxSize().padding(24.dp),
@@ -567,11 +567,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         }
                     }
                 }
-                return@Column
-            }
-
-            // 详情子视图
-            if (detailId != null) {
+            } else if (detailId != null) {
                 DetailContent(
                     pluginId = source.pluginId,
                     sourceKey = source.key,
@@ -625,9 +621,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                     },
                     onOpenRelated = { relId -> openDetail(relId) },
                 )
-                return@Column
-            }
-
+            } else {
             // 顶部分页胶囊栏
             Row(
                 Modifier
@@ -667,7 +661,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 }
             }
 
-            // 需要验证引导卡片
+            // 需要验证引导卡片 / 主内容区
             if (needVerify && tab in setOf("home", "search")) {
                 Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
                     CardBox {
@@ -683,9 +677,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         PrimaryButton("打开验证页面", icon = LineIcons.Globe, onClick = { startVerify() })
                     }
                 }
-                return@Column
-            }
-
+            } else {
             // 主内容区
             val contentBottomPad = if (multiSelect) 96.dp else 20.dp
             when (tab) {
@@ -1099,6 +1091,8 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         }
                     }
                 }
+            }
+            }
             }
         }
 
