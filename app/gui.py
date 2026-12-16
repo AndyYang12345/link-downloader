@@ -1359,8 +1359,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _row_download_dir(self, row):
         base = self.settings.download_dir
-        sub = row.subfolder or (
-            self._safe_subfolder((row.video.info or {}).get('vd_subfolder'))
+        sub = getattr(row, 'subfolder', '') or (
+            MainWindow._safe_subfolder((row.video.info or {}).get('vd_subfolder'))
             if row.video and isinstance(row.video.info, dict) else ''
         )
         if not sub:
@@ -3249,7 +3249,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             if again is None:
                 return False
             overwrite = again
-        task = core.DownloadTask(row.video, option, self._row_download_dir(row), save_cover=self.settings.save_cover)
+        task = core.DownloadTask(row.video, option, MainWindow._row_download_dir(self, row), save_cover=self.settings.save_cover)
         task.cloud = self.cloud_wanted()
         task.overwrite = overwrite
         task.save_subs = self.settings.save_subs
@@ -3288,7 +3288,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             dlg.set_quality(row.combo.currentIndex())
         if not dlg.exec():
             return
-        task = core.DownloadTask(row.video, dlg.option, self._row_download_dir(row), save_cover=self.settings.save_cover)
+        task = core.DownloadTask(row.video, dlg.option, MainWindow._row_download_dir(self, row), save_cover=self.settings.save_cover)
         task.cloud = self.cloud_wanted()
         task.section, task.precise = dlg.section, dlg.precise
         task.save_subs = False
