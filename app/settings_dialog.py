@@ -9,10 +9,11 @@ import shiboken6
 from PySide6.QtCore import QObject, QProcess, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout,
+    QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout,
     QWidget,
 )
 
+from .ui_kit import label as _label
 from . import APP_NAME, APP_VERSION, avatar, bilibili, core_update, hotkey, pan, sysopen, theme, ui
 from .config import (
     BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DANMAKU_AREAS, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
@@ -23,13 +24,6 @@ from .ui import Combo, HLine, IconButton, NavItem, Segmented, Toggle
 PAGES = [('general', '常规', 'settings'), ('fonts', '字体', 'type'), ('download', '下载', 'download'), ('danmaku', '字幕与弹幕', 'subtitles'),
          ('notify', '通知', 'bell'), ('network', '网络与登录', 'globe'), ('core', '解析内核', 'cube'),
          ('about', '关于', 'info')]
-
-
-def _label(text, name, wrap=False):
-    lab = QLabel(text)
-    lab.setObjectName(name)
-    lab.setWordWrap(wrap)
-    return lab
 
 
 def _btn(text, slot, name=''):
@@ -684,7 +678,7 @@ class SettingsPanel(ui.Overlay):
             try:
                 login_check.check_all(keys, self.s, login_saved, force, log, lambda res: emit(lambda: self._show_site(res)))
             except Exception as e:  # noqa: BLE001 - 解析内核没加载起来之类
-                log('warning', f'检查网站登录失败：{e}')
+                log('warning', f'检查网站登录失败（{type(e).__name__}）')
         threading.Thread(target=work, daemon=True, name='login-check').start()
 
     def _recheck_logins(self):
@@ -698,7 +692,7 @@ class SettingsPanel(ui.Overlay):
             return
         by = site_login.browser_of(res.key)
         by = ' · 来自导入的 cookies' if not by else f' · 用 {by} 登录的' if by != browser.find_browser()[1] else ''
-        more = '。解析一个要登录才能看的视频就知道了' if res.state == login_check.SAVED and not res.offline else ''
+        more = '。解析一个要登录才能看的视频就知道了' if res.state == login_check.SAVED and not res.offline and not res.detail else ''
         desc.set_status(res.text + more + by, error=res.state == login_check.BAD)
 
     def _site_login(self, site):
@@ -1127,7 +1121,7 @@ class SettingsPanel(ui.Overlay):
         lay.addSpacing(10)
         top = QHBoxLayout()
         top.setSpacing(16)
-        from .gui import app_icon_path
+        from .ui_kit import app_icon_path
         ic = QLabel()
         if app_icon_path():
             ic.setPixmap(QIcon(app_icon_path()).pixmap(64, 64))
@@ -1155,6 +1149,27 @@ class SettingsPanel(ui.Overlay):
                            ('各平台 logo', 'B站、X、YouTube、抖音、快手、视频号、百度网盘、夸克网盘、123云盘、Mega、PikPak 的 logo '
                                           '是各自的商标，只用来标识对应的分区')):
             self._row(lay, name, desc)
+        reader = QPlainTextEdit()
+        reader.setReadOnly(True)
+        reader.setAccessibleName('随包许可原文')
+        reader.setMinimumHeight(320)
+        reader.hide()
+
+        def show_notices():
+            if reader.isHidden() and not reader.toPlainText():
+                folder = os.path.join(getattr(sys, '_MEIPASS', ROOT), 'notices')
+                try:
+                    texts = []
+                    for name in ('windows', 'common'):
+                        with open(os.path.join(folder, name + '.txt'), encoding='utf-8') as f:
+                            texts.append(f.read())
+                    reader.setPlainText('\n\n'.join(texts))
+                except (OSError, UnicodeError):
+                    reader.setPlainText('随包许可文件不完整，请检查安装目录里的 notices 文件夹。')
+            reader.setVisible(reader.isHidden())
+
+        self._row(lay, '随包许可原文', '组件版本、版权声明和许可条款，可离线阅读。', _btn('查看或收起', show_notices))
+        lay.addWidget(reader)
         self._section(lay, '交流与反馈')
         from . import help_guide
         from .help_ui import copy_qq
@@ -1237,7 +1252,7 @@ class SettingsPanel(ui.Overlay):
 
 
 def ui_scroll(content):
-    from .gui import scroll_area
+    from .ui_kit import scroll_area
     return scroll_area(content)
 
 

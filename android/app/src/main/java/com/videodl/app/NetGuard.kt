@@ -1,5 +1,6 @@
 package com.videodl.app
 
+import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -16,7 +17,7 @@ import org.json.JSONObject
 
 /**
  * 流量保护：盯着系统的默认网络。从 Wi-Fi 换到移动数据（或连上「按流量计费」的热点）时，按设置「用移动数据时」
- * 暂停正在下的任务（视频、网盘、BT、Telegram、软件自己的新版安装包），连回 Wi-Fi 自动继续。在移动数据下新加的下载也一样先暂停着。
+ * 暂停正在下的任务（视频、网盘、BT、Telegram、软件自己的新版安装包）和谷歌云盘上传，连回 Wi-Fi 自动继续。在移动数据下新加的下载也一样先暂停着。
  *  - ask（默认）：暂停并问【继续用流量下载】【等连上 Wi-Fi】；选了继续，这段用移动数据的时间里不再问
  *    （连上 Wi-Fi 满 1 分钟后忘掉，下次换到移动数据再问；Wi-Fi 信号边缘来回切换时不反复问）
  *  - continue：照常下载
@@ -49,7 +50,9 @@ object NetGuard {
     private var restored = false        // 上次关掉 App 时还在等 Wi-Fi 的，已经接上了
     private val exemptPan = mutableSetOf<String>()    // 用户在移动数据下自己点了继续的网盘任务
     private val main = Handler(Looper.getMainLooper())
-    private var appCtx: Context? = null
+    private var appCtx: Application? = null
+    private var networkKnown = false
+    private var cloudAsked = false
     private var told = false            // 提醒过「下载已暂停」，还没收掉
 
     /** 在不计费的网络上待满 1 分钟：忘掉「继续用流量」的选择和用户自己点过继续的任务，下次换到移动数据重新拦 */
@@ -61,19 +64,30 @@ object NetGuard {
     }
 
     /** 现在不该用流量下载 */
-    val blocked get() = metered && when (mode) { "continue" -> false; "wifi" -> true; else -> !allowMetered }
+    val blocked get() = blocks(mode, metered = metered, allowed = allowMetered)
+
+    /** 拦不拦，只看这三样：设置、在不在用流量、这段时间里选过「继续用流量下载」没有（判定表见 NetGuardTest） */
+    internal fun blocks(mode: String, metered: Boolean, allowed: Boolean) =
+        metered && when (mode) { "continue" -> false; "wifi" -> true; else -> !allowed }
 
     /** 有流量保护暂停着的任务（前台服务据此保持运行：连回 Wi-Fi 时才能自动继续） */
-    val holding get() = DownloadRepo.tasks.any { it.status == "paused" && it.heldByNet } ||
-        heldPan.any { PanEngine.tasks[it]?.status == "paused" } || AppUpdate.held
+    val holding get() = DownloadRepo.tasks.any { it.status == TaskStatus.PAUSED && it.heldByNet } ||
+        heldPan.any { PanEngine.tasks[it]?.status == TaskStatus.PAUSED } || AppUpdate.held || CloudKeepAlive.held
 
-    fun attach(ctx: Context) {
+    fun attach(ctx: Application) {
         if (appCtx != null) return
-        appCtx = ctx.applicationContext
+        appCtx = ctx
         val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return
         runCatching {
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = onMetered(!free(caps))
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    networkKnown = true
+                    onMetered(!free(caps))
+                }
+                override fun onLost(network: Network) {
+                    networkKnown = false
+                    CloudKeepAlive.setBlocked(true)
+                }
             }, main)
         }.onFailure { Log.w(TAG, "监听网络失败", it) }
     }
@@ -94,17 +108,38 @@ object NetGuard {
     fun changeMode(m: String) {
         val old = blocked
         mode = m
+        syncCloud()
         if (old && !blocked) release() else if (!old && blocked) check()
     }
 
     private fun onMetered(m: Boolean) {
-        if (m == metered) return
+        val changed = m != metered
         metered = m
+        syncCloud()
+        if (!changed) return
         main.removeCallbacks(forgetConsent)
         if (!m) {
             main.postDelayed(forgetConsent, 60_000)
             release()
         } else check()
+    }
+
+    /** 包括重新打开应用时从磁盘恢复的队列。等 Wi-Fi 时保留服务，但不占用唤醒锁。 */
+    fun cloudPending(count: Int) {
+        val first = (count > 0 || CloudKeepAlive.waitingForCopy == 1) && CloudKeepAlive.pending == 0
+        CloudKeepAlive.pending = count
+        if (first) appCtx?.let { DownloadService.start(it) }
+        syncCloud()
+    }
+
+    private fun syncCloud() {
+        CloudKeepAlive.setBlocked(!networkKnown || blocked)
+        // 只用 Wi-Fi 时，单独同意下载也不能顺带放行自动备份。
+        if (!CloudKeepAlive.held || mode != "ask") cloudAsked = false
+        else if (networkKnown && !cloudAsked) {
+            cloudAsked = true
+            held()
+        }
     }
 
     /**
@@ -113,7 +148,7 @@ object NetGuard {
      */
     fun check() {
         if (!blocked || appCtx == null) return
-        var n = DownloadRepo.tasks.filter { it.status == "queued" || it.status == "running" }
+        var n = DownloadRepo.tasks.filter { it.status == TaskStatus.QUEUED || it.status == TaskStatus.RUNNING }
             .count { DownloadRepo.pause(it, byNet = true) }
         val pan = PanEngine.tasks.values.filter { it.active && it.id !in exemptPan && it.id !in heldPan }.map { it.id }
         if (pan.isNotEmpty()) {
@@ -140,7 +175,7 @@ object NetGuard {
         asking = false
         val ctx = appCtx ?: return
         Notifier.cancelMetered(ctx)
-        val videos = DownloadRepo.tasks.filter { it.status == "paused" && it.heldByNet }
+        val videos = DownloadRepo.tasks.filter { it.status == TaskStatus.PAUSED && it.heldByNet }
         videos.forEach { DownloadRepo.resume(it) }
         val pan = resumeHeldPan()
         val update = AppUpdate.resumeFromNet()
@@ -155,10 +190,10 @@ object NetGuard {
      * 停下来后由 [onPanTasks] 接着恢复。返回恢复了几个
      */
     private fun resumeHeldPan(): Int {
-        val pan = heldPan.filter { PanEngine.tasks[it]?.status == "paused" && (!blocked || it in exemptPan) }
+        val pan = heldPan.filter { PanEngine.tasks[it]?.status == TaskStatus.PAUSED && (!blocked || it in exemptPan) }
         heldPan -= pan.toSet()
         // 下完、失败、删掉的不用再管
-        heldPan.retainAll { PanEngine.tasks[it]?.status.let { s -> s == "running" || s == "queued" || s == "paused" } }
+        heldPan.retainAll { PanEngine.tasks[it]?.status.let { s -> s == TaskStatus.RUNNING || s == TaskStatus.QUEUED || s == TaskStatus.PAUSED } }
         saveHeld()
         if (pan.isNotEmpty()) PanEngine.call("resumeMany", JSONObject().put("ids", JSONArray(pan)))
         return pan.size
@@ -176,7 +211,7 @@ object NetGuard {
         if (!restored && PanEngine.tasksLoaded) {
             restored = true
             // 关掉时还没停下来的，引擎会自己接着下：不算等 Wi-Fi 的，下面照样拦
-            heldPan += prefs?.getStringSet("held", null).orEmpty().filter { PanEngine.tasks[it]?.status == "paused" }
+            heldPan += prefs?.getStringSet("held", null).orEmpty().filter { PanEngine.tasks[it]?.status == TaskStatus.PAUSED }
             if (heldPan.isNotEmpty()) told = true
         }
         if (blocked) check()
@@ -185,7 +220,7 @@ object NetGuard {
 
     /** 视频任务刚停下来：要是这时已经不拦了（暂停到一半连回了 Wi-Fi），马上接着下 */
     fun onVideoStopped(task: DownloadTask) {
-        if (task.status == "paused" && task.heldByNet && !blocked) DownloadRepo.resume(task)
+        if (task.status == TaskStatus.PAUSED && task.heldByNet && !blocked) DownloadRepo.resume(task)
     }
 
     /**
@@ -194,6 +229,7 @@ object NetGuard {
      */
     fun continueOnMetered() {
         allowMetered = true
+        syncCloud()
         DownloadRepo.tasks.filter { it.heldByNet }.forEach { it.exemptNet = true }
         exemptPan += heldPan
         AppUpdate.allowMetered()
@@ -209,8 +245,8 @@ object NetGuard {
     /** 前台服务每秒调一次：停着等 Wi-Fi 的都取消了（或者单独放行了），「下载已暂停」的提醒和对话框也收掉。
      *  留着的话，点里面的「继续用流量下载」会把以后新加的下载放行 */
     fun tidy() {
-        if (!told || AppUpdate.held || DownloadRepo.tasks.any { it.heldByNet && (it.active || it.status == "paused") } ||
-            heldPan.any { id -> PanEngine.tasks[id]?.let { it.active || it.status == "paused" } == true }) return
+        if (!told || AppUpdate.held || CloudKeepAlive.held || DownloadRepo.tasks.any { it.heldByNet && (it.active || it.status == TaskStatus.PAUSED) } ||
+            heldPan.any { id -> PanEngine.tasks[id]?.let { it.active || it.status == TaskStatus.PAUSED } == true }) return
         told = false
         asking = false
         appCtx?.let { Notifier.cancelMetered(it) }
@@ -236,14 +272,16 @@ object NetGuard {
 
     /** 流量保护暂停的任务还剩多少没下（字节；不知道大小的不算） */
     fun remaining(): Long =
-        DownloadRepo.tasks.filter { it.status == "paused" && it.heldByNet }.sumOf { maxOf(0L, it.total - it.done) } +
+        DownloadRepo.tasks.filter { it.status == TaskStatus.PAUSED && it.heldByNet }.sumOf { maxOf(0L, it.total - it.done) } +
             heldPan.mapNotNull { PanEngine.tasks[it] }.sumOf { if (it.size > 0) maxOf(0L, it.size - it.downloaded) else 0L } +
-            (if (AppUpdate.held) AppUpdate.remaining else 0L)
+            (if (AppUpdate.held) AppUpdate.remaining else 0L) +
+            (if (CloudKeepAlive.held) maxOf(0L, CloudKeepAlive.total - CloudKeepAlive.done) else 0L)
 
     /** 这个网盘引擎任务是流量保护暂停的 */
     fun isHeld(panId: String) = panId in heldPan
 
     /** 流量保护暂停着几个任务 */
-    fun heldCount(): Int = DownloadRepo.tasks.count { it.status == "paused" && it.heldByNet } +
-        heldPan.count { PanEngine.tasks[it]?.status == "paused" } + (if (AppUpdate.held) 1 else 0)
+    fun heldCount(): Int = DownloadRepo.tasks.count { it.status == TaskStatus.PAUSED && it.heldByNet } +
+        heldPan.count { PanEngine.tasks[it]?.status == TaskStatus.PAUSED } + (if (AppUpdate.held) 1 else 0) +
+        (if (CloudKeepAlive.held) CloudKeepAlive.pending + CloudKeepAlive.waitingForCopy else 0)
 }

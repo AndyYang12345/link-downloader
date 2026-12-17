@@ -2,7 +2,10 @@
 
 作为普通的 yt-dlp InfoExtractor 实现，下载、进度、重试等流程与其它站点完全一致。
 """
+import importlib
+import inspect
 import itertools
+import logging
 import json
 import re
 import struct
@@ -203,8 +206,8 @@ def needs_queue(url):
     """要去请求抖音分享页的链接：单独排队慢慢解析（见 _Pace），别的网站不用陪着等。合集里已经有数据的不用排。"""
     if not DouyinShareIE.suitable(url):
         return False
-    m = re.search(r'(?:/(?:video|note|slides)/|modal_id=)(\d+)', url)
-    return not (m and _known_douyin_item(m[1]))
+    aid = DouyinShareIE.work_id(url)
+    return not (aid and _known_douyin_item(aid))
 
 
 class _Pace:
@@ -249,10 +252,12 @@ def _keep_douyin_item(a):
 
     # 一个作品原样是 20～50 KB：只留 DouyinShareIE 用得到的
     video, mix = a.get('video') or {}, a.get('mix_info') or {}
+    drama = a.get('playlet_info') or {}
     item = {**only(a, 'aweme_id', 'desc', 'create_time'),
             'author': only(a.get('author'), 'nickname', 'unique_id', 'short_id'),
             'statistics': only(a.get('statistics'), 'digg_count', 'comment_count'),
             'mix_info': {**only(mix, 'mix_id', 'mix_name'), 'statis': only(mix.get('statis'), 'current_episode', 'updated_to_episode')},
+            'playlet_info': {**only(drama, 'total_episode'), 'statis': only(drama.get('statis'), 'current_episode')},
             'music': only(a.get('music'), 'title', 'duration', 'play_url'),
             'images': [{**only(i, 'uri', 'url_list', 'width', 'height'),
                         'video': {'play_addr': only((i.get('video') or {}).get('play_addr'), 'url_list')}}
@@ -295,28 +300,38 @@ class DouyinShareIE(InfoExtractor):
     IE_DESC = '抖音（分享页解析，免 cookies）'
     _VALID_URL = r'''(?x)https?://(?:
         v\.douyin\.com/[\w-]+|
-        (?:www\.|m\.)?(?:ies)?douyin\.com/(?:share/)?(?:video|note|slides)/\d+|
-        (?:www\.)?douyin\.com/[^?#]*\?(?:[^#]*&)?modal_id=\d+
+        (?:www\.|m\.)?(?:ies)?douyin\.com/(?:share/)?(?:video|note|slides)/(?P<path_id>\d+)(?=[/?#]|$)|
+        (?:www\.)?douyin\.com/[^?#]*\?(?:[^#]*&)?modal_id=(?P<modal>\d+)(?=[&#]|$)|
+        (?:www\.|m\.)?(?:ies)?douyin\.com/(?:share/)?user/[^/?#]+/?\?(?:[^#]*&)?(?:aweme|modal)_id=(?P<work>\d+)(?=[&#]|$)
     )'''
     _HEADERS = {'User-Agent': MOBILE_UA, 'Referer': 'https://www.douyin.com/'}
     # 由低到高探测；ratio=default 多数时候是作者上传的原始文件
     _RATIOS = ('540p', '720p', '1080p', 'default')
 
+    @classmethod
+    def work_id(cls, url):
+        # 只认作品路径或明确指向作品的参数，不能从短链附带的分享文案或跳转参数里找编号。
+        m = re.match(cls._VALID_URL, url)
+        return m and (m['path_id'] or m['modal'] or m['work'])
+
     def _real_extract(self, url):
-        patterns, page = (r'/(?:video|note|slides)/(\d+)', r'[?&]modal_id=(\d+)'), None
-        aweme_id = self._search_regex(patterns, url, 'id', default=None)
+        aweme_id, page = self.work_id(url), None
         if not aweme_id:            # 短链接会转到分享页：那一页就是要的数据，不用再请求一次
             self._be_visitor()
             _douyin_pace.wait()
             page, urlh = self._download_webpage_handle(url, None, '打开短链接', headers=self._HEADERS)
             if DouyinMixIE.suitable(urlh.url):      # 分享的是合集 / 短剧：列出里面的视频
                 return self.url_result(urlh.url, DouyinMixIE)
-            aweme_id = self._search_regex(patterns, urlh.url, 'id', default=None)
+            aweme_id = self.work_id(urlh.url)
             if not aweme_id:
                 raise ExtractorError('这个抖音链接不是作品（可能是主页、直播间或音乐）：请粘贴单个视频、图文或者合集的链接', expected=True)
 
         item = self._fetch_item(aweme_id, page)
         title = ' '.join((item.get('desc') or '').split()) or f'抖音_{aweme_id}'     # 文案里的换行合成空格
+        no = int_or_none(traverse_obj(item, ('playlet_info', 'statis', 'current_episode')))
+        if no and no > 0 and str(item.get('aweme_id')) == aweme_id:
+            from .collection import playlet_title
+            title = playlet_title(title, no, int_or_none(item['playlet_info'].get('total_episode')))
         info = {
             'id': aweme_id,
             'title': title,
@@ -455,9 +470,12 @@ class DouyinShareIE(InfoExtractor):
                 break
         if not res:
             raise ExtractorError('抖音这次没有给出作品数据，过一会儿再试', expected=True)
-        item = traverse_obj(res, ('item_list', 0, {dict}))
-        if item:
-            return item
+        items = res.get('item_list') or []
+        for item in items:
+            if isinstance(item, dict) and str(item.get('aweme_id')) == aweme_id:
+                return item
+        if items:
+            raise ExtractorError('抖音返回的作品编号与链接不符，请打开目标作品重新分享', expected=True)
         reason = traverse_obj(res, ('filter_list', 0, ('detail_msg', 'filter_reason')), get_all=False)
         raise ExtractorError(f'抖音未返回作品数据{"：" + reason if reason else "（可能已删除或设为私密）"}',
                              expected=True)
@@ -814,30 +832,29 @@ def _tiktok_images(aweme):
     return out
 
 
-def _patch_tiktok():
+def _patch_tiktok(name):
     """TikTok 图集：yt-dlp 只给背景音乐（mp3），这里把图片也取出来做成图文结果（背景音乐还在「仅音频」里）。"""
     from yt_dlp.extractor import tiktok
     base = tiktok.TikTokBaseIE
-    for name in ('_parse_aweme_video_web', '_parse_aweme_video_app'):
-        orig = getattr(base, name, None)
-        if orig is None or getattr(orig, '_vd_patched', False):
-            continue
+    orig = getattr(base, name, None)
+    if orig is None or getattr(orig, '_vd_patched', False):
+        return
 
-        def make(orig):
-            def wrapper(self, aweme_detail, *args, **kwargs):
-                info = orig(self, aweme_detail, *args, **kwargs)
-                flat = kwargs.get('extract_flat') or (len(args) >= 3 and args[2])
-                images = [] if flat else _tiktok_images(aweme_detail)
-                if not images:
-                    return info
-                music = [f for f in info.get('formats') or [] if f.get('vcodec') == 'none']
-                fields = {k: v for k, v in info.items() if k not in ('formats', 'thumbnails', 'duration')}
-                fields['title'] = ' '.join((aweme_detail.get('desc') or '').split())[:100] or \
-                    f'{fields.get("channel") or fields.get("uploader") or "TikTok"} 的图片'
-                return gallery_info(fields, images, music)
-            wrapper._vd_patched = True
-            return wrapper
-        setattr(base, name, make(orig))
+    def make(orig):
+        def wrapper(self, aweme_detail, *args, **kwargs):
+            info = orig(self, aweme_detail, *args, **kwargs)
+            flat = kwargs.get('extract_flat') or (len(args) >= 3 and args[2])
+            images = [] if flat else _tiktok_images(aweme_detail)
+            if not images:
+                return info
+            music = [f for f in info.get('formats') or [] if f.get('vcodec') == 'none']
+            fields = {k: v for k, v in info.items() if k not in ('formats', 'thumbnails', 'duration')}
+            fields['title'] = ' '.join((aweme_detail.get('desc') or '').split())[:100] or \
+                f'{fields.get("channel") or fields.get("uploader") or "TikTok"} 的图片'
+            return gallery_info(fields, images, music)
+        wrapper._vd_patched = True
+        return wrapper
+    setattr(base, name, make(orig))
 
 
 def _tiktok_photo_ie():
@@ -1055,17 +1072,76 @@ class WeixinChannelsIE(InfoExtractor):
 CUSTOM_EXTRACTORS = (DouyinShareIE, DouyinMixIE, KuaishouShareIE, XiaoHongShuNoteIE, WeixinChannelsIE)
 
 
+# 本程序会替换的内核接口。每组一起安装一次；FFmpeg 和 X 各有两个互相依赖的入口。
+# 值是模块、类、函数名和参数（? 可选，: 只能按名字传）。升级时先核对，不能盲目套用旧签名。
+PATCHES = {
+    'bilibili': [('extractor.bilibili', 'BilibiliBaseIE', 'extract_formats', 'self play_info')],
+    'twitter': [('extractor.twitter', 'TwitterIE', '_extract_status', 'self twid'),
+                ('extractor.twitter', 'TwitterIE', '_real_extract', 'self url')],
+    'instagram': [('extractor.instagram', 'InstagramBaseIE', '_extract_product', 'self product_info video_id? get_comments?')],
+    'tiktok_web': [('extractor.tiktok', 'TikTokBaseIE', '_parse_aweme_video_web', 'self aweme_detail webpage_url video_id extract_flat?')],
+    'tiktok_app': [('extractor.tiktok', 'TikTokBaseIE', '_parse_aweme_video_app', 'self aweme_detail')],
+    'direct': [('YoutubeDL', '', 'get_suitable_downloader', 'info_dict params? default? protocol? to_stdout?')],
+    'manifest': [('downloader.hls', 'HlsFD', 'can_download', 'manifest info_dict allow_unplayable_formats?')],
+    'marker': [('downloader.fragment', 'FragmentFD', '_write_ytdl_file', 'self ctx')],
+    'retry': [('downloader.fragment', 'HttpQuietDownloader', 'report_retry', 'self err count retries frag_index? fatal?')],
+    'part': [('downloader.fragment', 'FragmentFD', '_download_fragment', 'self ctx frag_url info_dict headers? request_data?')],
+    'append': [('downloader.fragment', 'FragmentFD', 'download_and_append_fragments',
+                'self ctx fragments info_dict :is_fatal? :pack_func? :finish_func? :tpe? :interrupt_trigger?')],
+    'ffmpeg': [('downloader.external', 'FFmpegFD', '_call_downloader', 'self tmpfilename info_dict'),
+               ('downloader.external', '', 'Popen', 'args *remaining :env? :text? :shell? **kwargs')],
+    'urlopen': [('YoutubeDL', 'YoutubeDL', 'urlopen', 'self req')],
+}
+_patch_lock = threading.RLock()
+_attempted = set()
+_log = logging.getLogger(__name__)
+
+
+def check_patch(key):
+    for module, cls, name, params in PATCHES[key]:
+        owner = importlib.import_module('yt_dlp.' + module)
+        owner = getattr(owner, cls) if cls else owner
+        if key == 'ffmpeg' and name not in vars(owner):
+            raise AttributeError(name)
+        target = getattr(owner, name)
+        signature = inspect.signature(target)
+        kinds = {inspect.Parameter.KEYWORD_ONLY: ':', inspect.Parameter.VAR_POSITIONAL: '*',
+                 inspect.Parameter.VAR_KEYWORD: '**', inspect.Parameter.POSITIONAL_OR_KEYWORD: ''}
+        actual = [kinds[p.kind] + p.name + ('?' if p.default is not p.empty else '')
+                  for p in signature.parameters.values()]
+        if not callable(target) or actual != params.split():
+            raise TypeError(f'{module}.{name} 参数已变')
+
+
+def install_once(key, apply):
+    with _patch_lock:
+        if key in _attempted:
+            return
+        _attempted.add(key)
+        try:
+            check_patch(key)
+            apply()
+        except Exception as exc:
+            _log.warning('内核补丁 %s 未启用：%s', key, exc)
+
+
 def register(ydl):
-    """把自定义提取器放到 yt-dlp 内置提取器之前（需以 auto_init=False 创建 YoutubeDL）。"""
-    _patch_bilibili()
-    _patch_twitter()
-    _patch_instagram()
-    _patch_tiktok()
+    """全局补丁只做一次。每个解析器都要单独登记自定义站点。"""
     from . import fastfd, fragfix
-    fastfd.install()        # 直链格式多连接下载（只在下载任务传了 vd_connections 时生效）
-    fragfix.install()       # 分片下载（HLS / DASH）：修 yt-dlp 一片下不下来就整个失败的毛病（只在传了 vd_frag 时生效）
-    for ie in (*CUSTOM_EXTRACTORS, _tiktok_photo_ie()):
-        ydl.add_info_extractor(ie())
+    install_once('bilibili', _patch_bilibili)
+    install_once('twitter', _patch_twitter)
+    install_once('instagram', _patch_instagram)
+    for key in ('tiktok_web', 'tiktok_app'):
+        install_once(key, lambda k=key: _patch_tiktok(PATCHES[k][0][2]))
+    install_once('direct', fastfd.install)
+    for key in ('manifest', 'marker', 'retry', 'part', 'append'):
+        install_once(key, lambda k=key: fragfix.install(k))
+    for ie in (*CUSTOM_EXTRACTORS, _tiktok_photo_ie):
+        try:
+            cls = ie() if ie is _tiktok_photo_ie else ie
+            ydl.add_info_extractor(cls())
+        except Exception as exc:
+            _log.warning('自定义提取器 %s 未启用：%s', ie.__name__, exc)
     ydl.add_default_info_extractors()
 
 

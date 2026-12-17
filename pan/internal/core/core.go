@@ -1,5 +1,5 @@
 // Package core 是软件的核心层：把链接识别、各网盘分享解析、下载队列串起来。
-// 电脑版（Wails）和以后的安卓版外壳都只调用这一层，不直接碰下面的模块。
+// 电脑版和安卓版都通过这一层使用网盘引擎，不直接碰下面的模块。
 package core
 
 import (
@@ -19,6 +19,7 @@ import (
 	"pandl/internal/config"
 	"pandl/internal/engine"
 	"pandl/internal/fsutil"
+	"pandl/internal/problem"
 	"pandl/internal/provider/baidu"
 	"pandl/internal/provider/direct"
 	"pandl/internal/provider/mega"
@@ -79,13 +80,14 @@ type Options struct {
 
 // Core 是软件核心。所有方法都可以并发调用。
 type Core struct {
-	interactive bool
-	captchas    *captchaBroker
-	Queue       *queue.Manager
-	accounts    *account.Store
-	loginers    map[string]account.Loginer
-	providers   map[string]share.Provider
-	stagers     map[string]stager
+	LoginWarning string
+	interactive  bool
+	captchas     *captchaBroker
+	Queue        *queue.Manager
+	accounts     *account.Store
+	loginers     map[string]account.Loginer
+	providers    map[string]share.Provider
+	stagers      map[string]stager
 	// Telegram 是 Telegram 频道 / 群组的解析和登录（下载走同一个队列）。
 	Telegram *telegram.Manager
 	torrents *torrent.Manager // 磁力链接 / BT 种子
@@ -102,10 +104,10 @@ type Core struct {
 	mu       sync.Mutex
 	asked    map[string]time.Time // 最近一次问到登录有没有效的时间
 	sessions map[string]*openShare
-	seen     *seenLinks // 剪贴板里已经提醒过的链接
 
-	stop     chan struct{}
-	stopOnce sync.Once
+	stop      chan struct{}
+	stopOnce  sync.Once
+	closeDone chan struct{}
 }
 
 type openShare struct {
@@ -163,8 +165,10 @@ func New(opts Options) (*Core, error) {
 		asking:      map[string]*sync.Mutex{},
 		asked:       map[string]time.Time{},
 	}
+	if err != nil {
+		c.LoginWarning = err.Error()
+	}
 	c.base, c.cancel = context.WithCancel(context.Background())
-	c.seen = loadSeenLinks(filepath.Join(opts.DataDir, "clipboard-seen.json"))
 	c.torrents = torrent.New(opts.DataDir, q.Client())
 	pk := pikpak.New(api, accounts)
 	c.pikpak = pk
@@ -190,6 +194,13 @@ func New(opts Options) (*Core, error) {
 		return nil, err
 	}
 	c.Telegram = tgm
+	if tgm.LoginWarning != "" {
+		if c.LoginWarning != "" {
+			c.LoginWarning = "网盘和 Telegram 登录信息" + account.ErrPreserved.Error()
+		} else {
+			c.LoginWarning = tgm.LoginWarning
+		}
+	}
 	q.Register(telegram.ProviderID, telegram.NewResolver(tgm))
 	return c, nil
 }
@@ -205,19 +216,34 @@ const leaveWait = 4 * time.Second
 
 // Close 停止下载并保存状态。
 func (c *Core) Close() {
-	saved := c.pikpak.Leave(leaveWait) // 要在取消之前：之后就不会再开始换令牌了
 	c.stopOnce.Do(func() {
-		close(c.stop)
-		c.mu.Lock()
-		c.cancel()
-		c.mu.Unlock()
+		c.closeDone = make(chan struct{})
+		go c.shutdown()
 	})
+	select {
+	case <-c.closeDone:
+	case <-time.After(6 * time.Second):
+		log.Print("引擎退出已等了 6 秒，停止等待")
+	}
+}
+
+func (c *Core) shutdown() {
+	defer close(c.closeDone)
+	saved := c.pikpak.Leave(leaveWait) // 要在取消之前，之后就不会再开始换令牌了
+	close(c.stop)
+	c.mu.Lock()
+	c.cancel()
+	c.mu.Unlock()
 	c.captchas.close()
-	c.Queue.Close()
-	c.Telegram.Close()
-	c.torrents.Close()
-	saved()
-	c.asks.Wait()
+	var wg sync.WaitGroup
+	for _, finish := range []func(){c.Queue.Close, c.Telegram.Close, c.torrents.Close, saved, c.asks.Wait} {
+		wg.Add(1)
+		go func(fn func()) {
+			defer wg.Done()
+			fn()
+		}(finish)
+	}
+	wg.Wait()
 }
 
 // begin：要在后台问网盘了。软件正在退出时返回 false（不要问了）；返回 true 时问完要 c.asks.Done()。
@@ -303,7 +329,6 @@ func (c *Core) OpenShare(ctx context.Context, link share.Link, pwd string) (Open
 	c.mu.Lock()
 	c.sessions[sid] = &openShare{link: link, sess: sess, lastUsed: time.Now()}
 	c.mu.Unlock()
-	c.seen.mark(link) // 之后再从剪贴板复制到这个链接时不再弹出
 	if asked != nil {
 		select {
 		case <-asked:
@@ -323,7 +348,7 @@ func (c *Core) session(sid string) (*openShare, error) {
 	defer c.mu.Unlock()
 	s := c.sessions[sid]
 	if s == nil {
-		return nil, errors.New("解析结果已过期，请重新解析链接")
+		return nil, problem.With(problem.Session, errors.New("解析结果已过期，请重新解析链接"))
 	}
 	s.lastUsed = time.Now()
 	return s, nil
@@ -413,6 +438,7 @@ func (c *Core) AddShareTasks(ctx context.Context, sid string, entries []share.En
 			Name:      f.Name,
 			NameFixed: true,
 			SaveDir:   localDir(saveDir, f.Path),
+			Root:      saveDir,
 			Size:      f.Size,
 		})
 		names = append(names, f.Name)

@@ -292,7 +292,7 @@ func (d *Download) Run(ctx context.Context) error {
 	err = d.file.Sync()
 	d.fileMu.Unlock()
 	if err != nil {
-		return Permanent(fmt.Errorf("写入磁盘失败：%w", err))
+		return WriteError(err)
 	}
 	return nil
 }
@@ -397,7 +397,7 @@ func (d *Download) prepare(size int64, ranges bool) error {
 		front = setSparse(f) != nil // U 盘、移动硬盘常用的 exFAT 不支持稀疏文件
 		if err := f.Truncate(size); err != nil {
 			f.Close()
-			return Permanent(fmt.Errorf("磁盘空间不足或无法分配：%w", err))
+			return WriteError(err)
 		}
 	}
 	d.fileMu.Lock()
@@ -496,7 +496,7 @@ func (d *Download) runWorkers(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := d.worker(wctx, n); err != nil {
+			if err := Guard("下载连接", func() error { return d.worker(wctx, n) }); err != nil {
 				once.Do(func() {
 					firstErr = err
 					cancel(err)
@@ -546,6 +546,9 @@ func (d *Download) worker(ctx context.Context, n int) error {
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if Offline(err) {
+			return err // 交回队列等网络，保留已经写入的进度
 		}
 		kind := classify(err)
 		switch kind {
@@ -872,7 +875,7 @@ func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte, afterCut
 					stream.XORKeyStream(buf[:w], buf[:w])
 				}
 				if _, werr := d.file.WriteAt(buf[:w], pos); werr != nil {
-					return progressed, gen, Permanent(fmt.Errorf("写入文件失败：%w", werr))
+					return progressed, gen, WriteError(werr)
 				}
 				pos += w
 				progressed = true

@@ -9,8 +9,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 )
 
 // ---------------------------------------------------------------- 国外的网盘
@@ -99,15 +102,42 @@ func proxyFor(proxy string) (func(*http.Request) (*url.URL, error), error) {
 
 // NetError 是连不上网站的错误：Error 给用户看，原来的错误在 Err 里。
 type NetError struct {
-	Msg string
-	Err error
+	Proxy bool
+	Msg   string
+	Err   error
 }
 
 func (e *NetError) Error() string { return e.Msg }
 func (e *NetError) Unwrap() error { return e.Err }
 
+// DiskWriteError 把本地写入失败和网络错误、网盘配额用尽分开。
+type DiskWriteError struct {
+	error
+	Full bool
+}
+
+func (e *DiskWriteError) Unwrap() error { return e.error }
+
+// WriteError 本地文件系统的错误不消耗网络重试次数。保留原始错误以便定位。
+func WriteError(err error) error {
+	msg := "写入磁盘失败，请检查保存位置和磁盘连接"
+	full := false
+	switch {
+	case errors.Is(err, syscall.ENOSPC) || runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(112)) || errors.Is(err, syscall.Errno(39))):
+		msg = "磁盘空间不足"
+		full = true
+	case errors.Is(err, syscall.EFBIG) || runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(223)):
+		msg = "文件太大，超出磁盘支持的大小"
+	}
+	return Permanent(&DiskWriteError{fmt.Errorf("%s：%w", msg, err), full})
+}
+
 // Friendly 把 Go 的网络错误（Get "https://…": dial tcp …）换成看得懂的话；不是网络错误的原样返回。
 func Friendly(err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && (pathErr.Op == "truncate" || pathErr.Op == "write" || pathErr.Op == "sync") {
+		return WriteError(pathErr)
+	}
 	var ne *NetError
 	var ue *url.Error
 	if err == nil || errors.As(err, &ne) || !errors.As(err, &ue) || errors.Is(err, context.Canceled) {
@@ -119,10 +149,10 @@ func Friendly(err error) error {
 	}
 	var op *net.OpError
 	if errors.As(err, &op) && op.Op == "proxyconnect" {
-		return &NetError{"代理连不上，请确认代理软件已经打开、代理地址没填错", err}
+		return &NetError{Proxy: true, Msg: "代理连不上，请确认代理软件已经打开、代理地址没填错", Err: err}
 	}
 	if site := abroadSite(host); site != "" {
-		return &NetError{"连不上 " + site + "：这个网站在国内要开代理（VPN）才能用，请确认代理已打开、节点能用后重试", err}
+		return &NetError{Proxy: true, Msg: "连不上 " + site + "：这个网站在国内要开代理（VPN）才能用，请确认代理已打开、节点能用后重试", Err: err}
 	}
 	var cert *tls.CertificateVerificationError
 	var ca x509.UnknownAuthorityError
@@ -130,13 +160,13 @@ func Friendly(err error) error {
 	var to net.Error
 	switch {
 	case errors.As(err, &cert), errors.As(err, &ca):
-		return &NetError{"连接 " + host + " 时证书不对，可能被代理或杀毒软件拦截了，请关掉它们后重试", err}
+		return &NetError{Proxy: true, Msg: "连接 " + host + " 时证书不对，可能被代理或杀毒软件拦截了，请关掉它们后重试", Err: err}
 	case errors.As(err, &dns):
-		return &NetError{"网络不通（找不到 " + host + "），请检查网络后重试", err}
+		return &NetError{Proxy: false, Msg: "网络不通（找不到 " + host + "），请检查网络后重试", Err: err}
 	case errors.As(err, &to) && to.Timeout():
-		return &NetError{"连接 " + host + " 超时，请检查网络后重试", err}
+		return &NetError{Proxy: false, Msg: "连接 " + host + " 超时，请检查网络后重试", Err: err}
 	}
-	return &NetError{"连接 " + host + " 出错，请检查网络后重试（" + root(ue.Err).Error() + "）", err}
+	return &NetError{Proxy: false, Msg: "连接 " + host + " 出错，请检查网络后重试（" + root(ue.Err).Error() + "）", Err: err}
 }
 
 // root 返回最里面的那个错误（外面几层是网址、端口这些，不用给用户看）。

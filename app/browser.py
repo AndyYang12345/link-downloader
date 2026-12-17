@@ -12,6 +12,7 @@
 3. 连接时不带 Origin、不经过任何代理。
 4. 用完立即关闭浏览器；浏览器进程在软件的 Job 里（proc_job.py），软件怎么退出它都会被结束。
 """
+import logging
 import json
 import os
 import shutil
@@ -184,10 +185,10 @@ class Cdp:
                     for fn in list(self._handlers.get(msg.get('method'), ())):
                         try:
                             fn(msg.get('params') or {}, msg.get('sessionId'))
-                        except Exception:  # noqa: BLE001 - 回调出错不能弄断读线程
-                            pass
-        except Exception:  # noqa: BLE001 - 浏览器关了
-            pass
+                        except Exception as fallback:  # noqa: BLE001 - 回调出错不能弄断读线程
+                            logging.getLogger(__name__).info('处理浏览器事件失败：%s', type(fallback).__name__)
+        except Exception as fallback:  # noqa: BLE001 - 浏览器关了
+            logging.getLogger(__name__).info('浏览器连接已断开：%s', type(fallback).__name__)
         self.closed = True
         for w in list(self._waiters.values()):
             w[0].set()
@@ -230,8 +231,8 @@ class Cdp:
         self.closed = True
         try:
             self.ws.close()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as fallback:  # noqa: BLE001
+            logging.getLogger(__name__).info('关闭浏览器连接失败：%s', type(fallback).__name__)
 
 
 # ---------------------------------------------------------------- 浏览器进程
@@ -266,7 +267,8 @@ class Browser:
                                      start_new_session=os.name != 'nt')   # 自成一组，退出时整组结束
         try:
             self.cdp = Cdp(self._wait_ws())
-        except Exception:
+        except Exception as fallback:
+            logging.getLogger(__name__).info('关闭浏览器超时：%s', type(fallback).__name__)
             self.kill()
             raise
 
@@ -508,7 +510,8 @@ def shutdown(plain=False):
     if b is not None:
         try:
             b.close(wait=2)
-        except Exception:  # noqa: BLE001
+        except Exception as fallback:  # noqa: BLE001
+            logging.getLogger(__name__).info('退出时关闭内置浏览器失败：%s', type(fallback).__name__)
             b.kill()
     if plain:
         close_plain(timeout=4)
