@@ -6,6 +6,7 @@ hiddenimports = collect_submodules('yt_dlp_ejs') + ['curl_cffi', 'zxingcpp']
 # app/fonts：界面英文字体 VDSans / VDSerif（Hanken Grotesk、Source Serif 4 子集，OFL 授权）；界面图标用 QtSvg 渲染
 datas = [('app/icon.ico', 'app'), ('app/fonts', 'app/fonts')] + collect_data_files('yt_dlp_ejs')
 datas += collect_data_files('curl_cffi')
+datas += [('notices/common.txt', 'notices'), ('notices/windows.txt', 'notices')]
 
 # 记下自带的 yt-dlp 版本：在线更新过的内核只有比它新时才用（app/core_update.py）
 import json  # noqa: E402

@@ -23,7 +23,6 @@ android {
         targetSdk = 36
         versionCode = 24
         versionName = "2.9.0"
-        versionNameSuffix = "-plugin.1"
         ndk {
             abiFilters += listOf("arm64-v8a")     // 手机基本都是 arm64，只打这一种，安装包小一半
         }
@@ -57,6 +56,7 @@ android {
 
     buildTypes {
         release {
+            versionNameSuffix = "-plugin.1"
             isMinifyEnabled = false      // Python 端按名字回调 Kotlin 方法，混淆会改名导致下载失败
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
@@ -91,9 +91,9 @@ android {
     }
 }
 
-// 没有签名时不能让 assembleRelease 退回到生成 unsigned.apk。普通调试和离线检查不用密钥。
+// 仅在使用 -PldReleaseDir 正式发版时强制要求 release 签名密钥；个人 CI 未配置密钥时按上方配置回退 debug 签名以便直接安装。
 gradle.taskGraph.whenReady {
-    if (hasTask(":app:preReleaseBuild")) {
+    if (hasTask(":app:preReleaseBuild") && releaseDir != null) {
         val key = android.signingConfigs.findByName("release")
         check(key?.storeFile?.isFile == true) { "缺少安卓正式签名密钥，请检查签名密钥/keystore.properties 和密钥文件" }
     }
@@ -156,9 +156,9 @@ listOf("debug", "release").forEach { variant ->
             val data = JsonSlurper().parse(noticeDir.resolve("manifest.json")) as Map<*, *>
             val locked = (data["android"] as Map<*, *>)["runtime"] as List<*>
             val actual = modules.get()
-            // 插件版额外引入 Media3 ExoPlayer / OkHttp（均属 Apache-2.0，已在 android.txt 中声明）
-            val allowedExtra = setOf("androidx.media3", "com.squareup.okhttp3")
-            val unexpected = actual.filter { it !in locked && allowedExtra.none { p -> it.startsWith("$p:") } }
+            // 插件版额外引入 Media3 ExoPlayer / UI / OkHttp 及其 AndroidX 传递依赖（均属 Apache-2.0，已在 android.txt 中声明）
+            val allowedExtra = setOf("androidx.", "com.squareup.okhttp3:", "com.squareup.okio:", "com.google.guava:", "org.jetbrains.kotlin:")
+            val unexpected = actual.filter { it !in locked && allowedExtra.none { p -> it.startsWith(p) } }
             check(unexpected.isEmpty()) { "安卓随包依赖已有未核对新增：$unexpected" }
         }
     }

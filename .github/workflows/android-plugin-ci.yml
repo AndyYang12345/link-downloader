@@ -7,6 +7,7 @@ on:
       - 'android/**'
       - 'app/**'
       - 'pan/**'
+      - 'notices/**'
       - '.github/workflows/android-plugin-ci.yml'
     tags:
       - 'v*-android-plugin.*'
@@ -16,6 +17,7 @@ on:
       - 'android/**'
       - 'app/**'
       - 'pan/**'
+      - 'notices/**'
   workflow_dispatch:
 
 permissions:
@@ -96,7 +98,8 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             label="${GITHUB_REF_NAME#v}"
           else
-            label="2.8.1-plugin-dev-${GITHUB_SHA::7}"
+            ver=$(python3 -c "import re; print(re.search(r\"APP_VERSION\\s*=\\s*'([^']+)'\", open('app/__init__.py').read()).group(1))")
+            label="${ver}-plugin-dev-${GITHUB_SHA::7}"
           fi
           out="dist/LinkDownloader-Plugin-${label}-arm64-v8a.apk"
           cp "$apk" "$out"
