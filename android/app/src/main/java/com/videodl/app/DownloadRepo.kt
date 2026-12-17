@@ -37,6 +37,7 @@ class DownloadTask(val id: Long, item: VideoItem, optIndex: Int, val burn: Boole
     val tag = option.tag + (section?.let { " · 片段 ${Clip.clock(it.first)}～${Clip.clock(it.second)}" } ?: "")
     var savedTag = tag                              // 实际下载的格式（自动换格式重试时会变）
     val title = item.title
+    val subfolder = Storage.safeSubfolder(item.subfolder)
     // queued / running / merging / converting / burning / saving / finishing / done / failed / cancelled / paused
     // finishing：视频已经存好，只剩字幕、封面、记历史这些很快的收尾，不能再取消（免得「已取消」了文件却在）
     // paused：暂停（现在只有流量保护会暂停）。已经下的留在临时文件夹里，继续时接着下
@@ -358,7 +359,7 @@ object DownloadRepo {
                     if (stop()) throw CancellationException("已取消")
                     setStatus(task, TaskStatus.SAVING)
                     task.mime = Storage.mimeOf(ext)
-                    val sub = Storage.safeSubfolder(task.item.subfolder)
+                    val sub = task.subfolder
                     val file = Storage.saveMedia(app, output, name, task.mime, subfolder = sub, isCancelled = stop)
                     val uri = file.uri
                     val baseWhere = if (task.mime.startsWith("image/")) Storage.describePictures(app) else Storage.describe(app)
