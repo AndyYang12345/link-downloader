@@ -10,14 +10,21 @@
 这样代理、Cookie、证书等设置和解析时完全一致。
 """
 import collections
+import errno
+import hashlib
 import json
 import os
 import re
 import sys
+import queue
+import weakref
 import threading
 import time
+import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from urllib.parse import urlsplit
+
+from . import fsutil
 
 KB = 1024
 MB = 1024 * KB
@@ -102,6 +109,62 @@ def cancellable(work, is_cancelled, drop=None):
         raise r
     finally:
         del r
+
+
+class InterruptibleResponse:
+    """只让后台线程接触网络，文件、进度和清理仍由下载线程负责。
+    一个响应复用一个读线程。取消时不跨线程 close（它也可能等待读锁）。
+    """
+
+    def __init__(self, response, stopped):
+        self._response = response
+        self._stopped = stopped
+        self._requests = queue.SimpleQueue()
+        self._finish = weakref.finalize(self, self._requests.put, None)
+        threading.Thread(target=self._reader, args=(response, self._requests),
+                         name='download-read', daemon=True).start()
+
+    @staticmethod
+    def _reader(response, requests):
+        try:
+            while (job := requests.get()) is not None:
+                size, result = job
+                try:
+                    result.put(response.read(size))
+                except BaseException as e:
+                    result.put(e)
+                    return
+        finally:
+            response.close()
+
+    def read(self, size=None):
+        if not self._finish.alive:
+            raise ValueError('响应已关闭')
+        result = queue.SimpleQueue()
+        self._requests.put((size, result))
+        while not self._stopped():
+            try:
+                data = result.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if isinstance(data, BaseException):
+                self.close()  # 读线程已经退出，再次读取应立即报错
+                raise data
+            return data
+        self.close()
+        raise Cancelled()
+
+    def close(self):
+        self._finish()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def __getattr__(self, name):
+        return getattr(self._response, name)
 
 
 def connect(urlopen, url, headers, is_cancelled):
@@ -269,10 +332,25 @@ def _set_sparse(f):
     return bool(k32.DeviceIoControl(msvcrt.get_osfhandle(f.fileno()), 0x900C4, None, 0, None, 0, ctypes.byref(n), None))
 
 
+def _strong_tag(resp):
+    tag = _header(resp, 'ETag').strip()
+    return tag if len(tag) >= 2 and tag.startswith('"') and tag.endswith('"') else ''
+
+
+def park_partial(path, state):
+    """不确定是否同一份资源，保留旧文件和它的进度，不覆盖已有备份。"""
+    suffix = '.old-' + uuid.uuid4().hex
+    for p in (path, state, state + '.tmp'):
+        if os.path.lexists(p):
+            if not os.path.isfile(p) or os.path.islink(p):
+                raise DownloadFailed('临时路径已被占用')
+            os.rename(p, p + suffix)
+
+
 class FastDownloader:
     def __init__(self, urls, headers, path, urlopen, on_progress=None, is_cancelled=None,
                  connections=4, chunk_size=4 * MB, slow_bps=150 * KB, slow_window=8.0, total_hint=0,
-                 state_path=None, min_split=1 * MB, max_request=0, adopt_partial=False, spread=0, on_stall=None):
+                 state_path=None, min_split=1 * MB, max_request=0, adopt_partial=False, spread=0, on_stall=None, resource=None, expected_digest=None):
         self.urls = list(dict.fromkeys(u for u in urls if u))
         self.headers = {k: v for k, v in (headers or {}).items() if k.lower() not in ('range', 'cookie')}
         if not any(k.lower() == 'accept-encoding' for k in self.headers):
@@ -290,8 +368,10 @@ class FastDownloader:
         self.slow_window = slow_window
         self.state_path = state_path
         self.max_request = int(max_request or 0)       # 每次请求最多要这么多字节（0 = 不限；YouTube 一次要太多会被限速）
-        # 没有进度文件、但 path 已经有一部分（比文件小）：是普通单连接下载（yt-dlp 自己的下载器）下了一半的，
-        # 前面这些字节是好的，接着下剩下的（不然换成多连接后要从头下）
+        # 地址里的签名会变，不把它写进进度文件。能拿到视频和流编号时优先用它们。
+        self.resource = hashlib.sha256(json.dumps(resource, sort_keys=True).encode()).hexdigest() if resource else ''
+        self.expected_digest = expected_digest   # 安装包由调用方在完成后核对整个文件
+        self.etag = ''
         self.adopt_partial = adopt_partial
         # 各连接从前几个候选地址轮流开始（0 = 全部候选地址轮流；1 = 都从第一个开始，适合已经测速排好序的地址）
         self.spread = int(spread or 0)
@@ -312,6 +392,7 @@ class FastDownloader:
         self._live = 0                  # 正在干活的连接（不算卡死了、不等它的）
         self._zombies = 0               # 不等它了、但是还没醒过来的连接
         self._idle = threading.Event()  # 干活的连接都结束了
+        self._written = threading.Event()  # 最后一块已写完，叫醒等着领活的连接
         self._last_data = 0.0
         self._run_start = 0.0
         self._run_done = 0
@@ -325,7 +406,6 @@ class FastDownloader:
             self.total = info['total']
             self._ranged(info['url'])
         else:
-            self._drop_state()
             self._single()
         self._report(force=True)
         return self.path
@@ -354,6 +434,7 @@ class FastDownloader:
                     # 能用的地址放最前面；有跳转（如抖音播放接口 → CDN）时直接用跳转后的地址，省掉每块一次跳转
                     self.urls.pop(i)
                     self.urls[:0] = [final] if final == url else [final, url]
+                    self.etag = _strong_tag(resp)
                     return {'ranges': True, 'total': int(m.group(1)), 'url': final}
                 if got_page(resp):
                     self._error = DownloadFailed(PAGE_TEXT)
@@ -400,29 +481,96 @@ class FastDownloader:
             raise Cancelled()
 
     # ---------------------------------------------------------- 续传进度文件
-    def _load_state(self):
-        if not self.state_path:
-            return None
-        if self.adopt_partial and not os.path.exists(self.state_path):
+    def _matches(self, segs):
+        """进度记的是还没下的洞。只核对洞之间真正写过的区间，不能拿稀疏文件的零来比。"""
+        cursor = 0
+        with open(self.path, 'rb') as f:
+            for start, end in sorted((s.pos(), s.end) for s in segs) + [(self.total, self.total)]:
+                if start < cursor:
+                    return False
+                if start > cursor:
+                    length = start - cursor
+                    # 电脑端传了资源标识或安装包摘要。没有可靠的共同校验标记时，已写过的全部重读。
+                    if self.resource or self.expected_digest:
+                        window = min(self.max_request or 4 * MB, 4 * MB)
+                        ranges = ((p, min(window, start - p)) for p in range(cursor, start, window))
+                    else:  # 手机入口沿用原有抽样，不增加移动数据用量
+                        size = length if length <= 384 else 128
+                        ranges = [(p, size) for p in sorted({cursor, (cursor + start - size) // 2, start - size})]
+                    for offset, size in ranges:
+                        if not self._compare(f, offset, size):
+                            return False
+                cursor = end
+        return True
+
+    def _compare(self, f, offset, size):
+        end = offset + size
+        f.seek(offset)
+        while offset < end:
+            self._check_cancel()
+            h = dict(self.headers, Range=f'bytes={offset}-{end - 1}')
+            resp = InterruptibleResponse(connect(self.urlopen, self.urls[0], h, self.is_cancelled), self.is_cancelled)
             try:
-                size = os.path.getsize(self.path)
-            except OSError:
-                size = 0
-            if 0 < size < self.total:
-                os.truncate(self.path, self.total)      # 后面补成完整大小（空着的部分接下来多连接去下）
-                return [_Seg(0, self.total, size)]
+                if _status(resp) != 206:
+                    if got_page(resp):
+                        raise DownloadFailed(PAGE_TEXT)
+                    return False
+                _check_range(resp, offset, self.total)
+                match = _CONTENT_RANGE.search(_header(resp, 'Content-Range'))
+                if not match or not offset <= int(match.group(2)) < end:
+                    return False
+                stop = int(match.group(2)) + 1
+                while offset < stop:
+                    self._check_cancel()
+                    block = resp.read(min(128 * KB, stop - offset))
+                    if not block:
+                        raise DownloadFailed('核对已下载部分时连接中断')
+                    if block != f.read(len(block)):
+                        return False
+                    offset += len(block)
+            finally:
+                resp.close()
+        return True
+
+    def _load_state(self):
+        if not self.state_path or not os.path.isfile(self.path) or os.path.islink(self.path) or os.path.islink(self.state_path):
+            return None
+        size = os.path.getsize(self.path)
+        if not os.path.exists(self.state_path):
+            # 单连接留下的前缀没有进度文件，先对过内容才能补齐。
+            segs = [_Seg(0, self.total, size)]
+            if self.adopt_partial and 0 < size < self.total and self._matches(segs):
+                os.truncate(self.path, self.total)
+                return segs
             return None
         try:
             with open(self.state_path, encoding='utf-8') as f:
                 st = json.load(f)
-            if int(st.get('total') or 0) != self.total or os.path.getsize(self.path) != self.total:
+            if not isinstance(st, dict) or st.get('version', 0) not in (0, 1):
                 return None
-            segs = [_Seg(int(a), int(b), int(d)) for a, b, d in st.get('segments') or []]
-            if any(not (0 <= s.start <= s.pos() <= s.end <= self.total) for s in segs):
+            if st.get('total') != self.total or size != self.total or not isinstance(st.get('segments'), list):
                 return None
-            return segs
+            segs = [_Seg(a, b, d) for a, b, d in st['segments']]
+            last = 0
+            for s in sorted(segs, key=lambda x: x.start):
+                if not all(type(i) is int for i in (s.start, s.end, s.done)) or not (last <= s.start <= s.pos() <= s.end <= self.total):
+                    return None
+                last = s.end
         except (OSError, ValueError, TypeError):
             return None
+        if self.expected_digest and st.get('digest') == self.expected_digest:
+            return segs
+        if st.get('resource') and self.resource and st['resource'] != self.resource:
+            return None
+        if st.get('etag') and self.etag and st['etag'] != self.etag:
+            return None
+        if self.resource and self.resource == st.get('resource') and self.etag and self.etag == st.get('etag'):
+            return segs
+        return segs if self._matches(segs) else None
+
+    def progress_data(self, total, segments):
+        return {'version': 1, 'resource': self.resource, 'etag': self.etag, 'digest': self.expected_digest,
+                'total': total, 'segments': segments}
 
     def _save_state(self, force=False):
         if not self.state_path or not self._segs:
@@ -434,11 +582,8 @@ class FastDownloader:
             self._last_save = now
             segs = [[s.start, s.end, s.done] for s in self._segs if s.remaining() > 0]
             total = self.total
-        tmp = self.state_path + '.tmp'
         try:
-            with open(tmp, 'w', encoding='utf-8') as f:
-                json.dump({'total': total, 'segments': segs}, f)
-            os.replace(tmp, self.state_path)
+            fsutil.write_json(self.state_path, self.progress_data(total, segs))
         except OSError:
             pass
 
@@ -456,16 +601,26 @@ class FastDownloader:
         for url in self.urls:
             self.done = 0
             try:
-                resp = connect(self.urlopen, url, dict(self.headers), self.is_cancelled)
+                resp = InterruptibleResponse(connect(self.urlopen, url, dict(self.headers), self.is_cancelled), self.is_cancelled)
                 try:
                     # 服务器给的 Content-Length 才是准数；total_hint 只是估算（如 filesize_approx），
                     # 不能拿来判断下没下完：实际 17 字节、估算 19 时，下完了也会报「下载不完整」
-                    exact = int(_header(resp, 'Content-Length') or 0)
+                    length = _header(resp, 'Content-Length')
+                    exact = int(length or 0)
+                    if _status(resp) == 206:
+                        # 顺序下载不再补下一段。即使这段的长度正确，也得覆盖整个文件。
+                        span = _CONTENT_RANGE.fullmatch(_header(resp, 'Content-Range').strip())
+                        if (not span or span[3] == '*' or int(span[1]) != 0 or int(span[2]) + 1 != int(span[3])
+                                or (length and exact != int(span[3]))):
+                            raise DownloadFailed('服务器只返回了部分文件，无法顺序下载')
+                        exact = int(span[3])
                     if exact:
                         self.total = exact
                     block = resp.read(256 * KB)
                     if is_page(block):
                         raise DownloadFailed(PAGE_TEXT)
+                    if self.state_path and (os.path.exists(self.state_path) or (os.path.isfile(self.path) and os.path.getsize(self.path))):
+                        park_partial(self.path, self.state_path)
                     with open(self.path, 'wb') as f:
                         while block:
                             self._check_cancel()
@@ -477,7 +632,7 @@ class FastDownloader:
                             block = resp.read(256 * KB)
                 finally:
                     resp.close()
-                if exact and self.done < exact:
+                if exact and self.done != exact:
                     raise DownloadFailed(f'下载不完整（{self.done}/{exact}）')
                 if not exact:
                     self.total = self.done          # 不知道总大小：下完的就是全部
@@ -493,6 +648,9 @@ class FastDownloader:
         total = self.total
         segs = self._load_state()
         if segs is None:
+            if self.state_path and (os.path.lexists(self.state_path) or
+                                    (os.path.lexists(self.path) and (os.path.islink(self.path) or os.path.getsize(self.path)))):
+                park_partial(self.path, self.state_path)
             with open(self.path, 'wb') as f:
                 sparse = _set_sparse(f)
                 f.truncate(total)
@@ -509,6 +667,7 @@ class FastDownloader:
         self._alive = self._live = n
         self._last_data = self._run_start
         self._idle.clear()
+        self._written.clear()
         for i in range(n):
             self._start(i)
         self._watch()
@@ -665,7 +824,7 @@ class FastDownloader:
             if seg is None:
                 return
             if seg is _WAIT:
-                time.sleep(0.25)
+                self._written.wait(0.25)
                 continue
             err = None
             try:
@@ -735,6 +894,8 @@ class FastDownloader:
                     raise DownloadFailed(PAGE_TEXT)     # 下到一半换到了要登录的 Wi-Fi：不是服务器不支持分段，已经下好的不能丢
                 raise RangeUnsupported(f'服务器没有按分段返回（HTTP {_status(resp)}）')
             _check_range(resp, start, self.total)
+            if self.etag and _strong_tag(resp) and _strong_tag(resp) != self.etag:
+                raise DownloadFailed('服务器上的文件和刚才的不一样')
             w_t, w_bytes = time.monotonic(), 0
             bs = 16 * KB                # 一块收完才算收到：从小块开始，网很慢时也看得出来有数据
             while True:
@@ -760,10 +921,20 @@ class FastDownloader:
                         seg.writing = wpos + n
                 if n <= 0:
                     break           # 这段的后半截被别的连接接走了，到头了
-                me.file.seek(wpos)
-                left = memoryview(block)[:n]
-                while left:
-                    left = left[me.file.write(left):]       # 空间快用光时，系统可能只写进去一部分，不报错：接着写剩下的，写不了才报错
+                try:
+                    me.file.seek(wpos)
+                    left = memoryview(block)[:n]
+                    while left:
+                        written = me.file.write(left)
+                        if not written:
+                            raise OSError(errno.EIO, '写入磁盘失败')
+                        left = left[written:]     # 空间快用光时可能只写了一部分
+                except OSError as exc:
+                    # 文件操作失败，换下载地址也没用。不能把连接中断的 OSError 一起拦下来。
+                    with self._lock:
+                        if not me.dropped:
+                            self._fatal = self._fatal or exc
+                    return
                 now = time.monotonic()
                 with self._lock:
                     seg.done += n
@@ -772,6 +943,8 @@ class FastDownloader:
                     seg.last_recv = self._last_data = now
                     self.done += n
                     self.fetched += n
+                    if self.done == self.total:
+                        self._written.set()
                 w_bytes += n
                 self._report()
                 if n < len(block) or wpos + n >= end:

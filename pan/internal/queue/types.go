@@ -4,6 +4,7 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"pandl/internal/engine"
 )
@@ -64,50 +65,61 @@ type EventSink interface {
 
 // Task 是保存到磁盘的任务数据。
 type Task struct {
-	ID          string          `json:"id"`
-	Provider    string          `json:"provider"`
-	Source      json.RawMessage `json:"source"`
-	Name        string          `json:"name"`
-	NameFixed   bool            `json:"nameFixed,omitempty"`
-	SaveDir     string          `json:"saveDir"`
-	FilePath    string          `json:"filePath,omitempty"`
-	Size        int64           `json:"size"`
-	Downloaded  int64           `json:"downloaded"`
-	Status      Status          `json:"status"`
-	Error       string          `json:"error,omitempty"`
-	NeedLogin   bool            `json:"needLogin,omitempty"` // 失败是因为没登录或登录失效：界面给「登录」按钮，登录好了自动重试
-	Conns       int             `json:"conns,omitempty"`
-	Files       int             `json:"files,omitempty"` // 一个任务里有几个文件（BT 种子里勾选的那些）；0 表示就是一个文件
-	AutoRetries int             `json:"autoRetries,omitempty"`
-	RetryAt     int64           `json:"retryAt,omitempty"`
-	CreatedAt   int64           `json:"createdAt"`
-	FinishedAt  int64           `json:"finishedAt,omitempty"`
-	State       engine.State    `json:"state"`
-	Cleaned     bool            `json:"cleaned,omitempty"`  // 善后（如删除临时转存的文件）已做或已交给待清理清单
-	Verified    string          `json:"verified,omitempty"` // 下载后校验通过时的校验方式（如 “MD5”），空表示平台没有提供校验信息
+	waitSince time.Time
+	Crashes   int          `json:"crashes,omitempty"` // 只有上次异常退出时仍在跑的任务计数
+	Tracking  bool         `json:"tracking,omitempty"`
+	Outputs   []OutputFile `json:"outputs,omitempty"`
+	Root      string       `json:"root,omitempty"`
+	Parents   []OutputFile `json:"parents,omitempty"`
+
+	ID           string          `json:"id"`
+	Provider     string          `json:"provider"`
+	Source       json.RawMessage `json:"source"`
+	Name         string          `json:"name"`
+	NameFixed    bool            `json:"nameFixed,omitempty"`
+	SaveDir      string          `json:"saveDir"`
+	FilePath     string          `json:"filePath,omitempty"`
+	Size         int64           `json:"size"`
+	Downloaded   int64           `json:"downloaded"`
+	Status       Status          `json:"status"`
+	Error        string          `json:"error,omitempty"`
+	Code         string          `json:"code,omitempty"`
+	NeedLogin    bool            `json:"needLogin,omitempty"` // 失败是因为没登录或登录失效：界面给「登录」按钮，登录好了自动重试
+	Conns        int             `json:"conns,omitempty"`
+	Files        int             `json:"files,omitempty"` // 一个任务里有几个文件（BT 种子里勾选的那些）；0 表示就是一个文件
+	NetworkWaits int             `json:"networkWaits,omitempty"`
+	AutoRetries  int             `json:"autoRetries,omitempty"`
+	RetryAt      int64           `json:"retryAt,omitempty"`
+	CreatedAt    int64           `json:"createdAt"`
+	FinishedAt   int64           `json:"finishedAt,omitempty"`
+	State        engine.State    `json:"state"`
+	Cleaned      bool            `json:"cleaned,omitempty"`  // 善后（如删除临时转存的文件）已做或已交给待清理清单
+	Verified     string          `json:"verified,omitempty"` // 下载后校验通过时的校验方式（如 “MD5”），空表示平台没有提供校验信息
 }
 
 // TaskView 是给界面显示的任务信息。
 type TaskView struct {
-	ID         string `json:"id"`
-	Provider   string `json:"provider"`
-	Name       string `json:"name"`
-	SaveDir    string `json:"saveDir"`
-	FilePath   string `json:"filePath"`
-	Size       int64  `json:"size"`       // 小于 0 表示未知
-	Downloaded int64  `json:"downloaded"` // 已下载字节
-	Status     Status `json:"status"`
-	Phase      string `json:"phase"` // 当前阶段的文字说明
-	Error      string `json:"error"`
-	NeedLogin  bool   `json:"needLogin,omitempty"` // 失败是因为没登录或登录失效
-	Speed      int64  `json:"speed"`               // 字节/秒
-	ETA        int64  `json:"eta"`                 // 剩余秒数，-1 表示未知
-	Conns      int    `json:"conns"`               // 正在传输的连接数
-	CreatedAt  int64  `json:"createdAt"`
-	FinishedAt int64  `json:"finishedAt"`
-	RetryAt    int64  `json:"retryAt"`         // 自动重试的时间（毫秒时间戳），0 表示不会自动重试
-	Verified   string `json:"verified"`        // 校验通过时的校验方式（如 “MD5”），空表示没有校验
-	Files      int    `json:"files,omitempty"` // 任务里的文件数（BT 种子），0 表示一个文件
+	Outputs    []OutputFile `json:"outputs,omitempty"`
+	ID         string       `json:"id"`
+	Provider   string       `json:"provider"`
+	Name       string       `json:"name"`
+	SaveDir    string       `json:"saveDir"`
+	FilePath   string       `json:"filePath"`
+	Size       int64        `json:"size"`       // 小于 0 表示未知
+	Downloaded int64        `json:"downloaded"` // 已下载字节
+	Status     Status       `json:"status"`
+	Phase      string       `json:"phase"` // 当前阶段的文字说明
+	Error      string       `json:"error"`
+	Code       string       `json:"code,omitempty"`
+	NeedLogin  bool         `json:"needLogin,omitempty"` // 失败是因为没登录或登录失效
+	Speed      int64        `json:"speed"`               // 字节/秒
+	ETA        int64        `json:"eta"`                 // 剩余秒数，-1 表示未知
+	Conns      int          `json:"conns"`               // 正在传输的连接数
+	CreatedAt  int64        `json:"createdAt"`
+	FinishedAt int64        `json:"finishedAt"`
+	RetryAt    int64        `json:"retryAt"`         // 自动重试的时间（毫秒时间戳），0 表示不会自动重试
+	Verified   string       `json:"verified"`        // 校验通过时的校验方式（如 “MD5”），空表示没有校验
+	Files      int          `json:"files,omitempty"` // 任务里的文件数（BT 种子），0 表示一个文件
 }
 
 // ProgressItem 是一个运行中任务的实时进度。
@@ -130,6 +142,7 @@ type Progress struct {
 
 // AddRequest 是添加任务的参数。
 type AddRequest struct {
+	Root      string          // 分享的保存目录，到这里停止清理空目录
 	Provider  string          // 平台 ID，如 "direct"、"baidu"
 	Source    json.RawMessage // 平台自己的信息，Resolve 时原样传回
 	Name      string          // 建议的文件名

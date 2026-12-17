@@ -17,12 +17,13 @@ from PySide6.QtWidgets import (
     QPushButton, QSizePolicy, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .ui_kit import label as _label, clear_widget as _clear
 from . import icons, sysopen, theme, ui
 from .folder_dialog import TextDialog
 from .history import PAN
 from .pan import (
     BROWSER_LOGIN, COMPLETED, FAILED, LOGIN_PROVIDERS, PAUSED, PROVIDERS, QUEUED, RUNNING, Batch, Engine, fmt_bytes, human_eta,
-    now,
+    error_code, needs_login, now,
 )
 from .theme import c
 from .ui import Card, HLine, IconButton, PlatformTag, ProgressLine, SelectButton, Spark
@@ -77,14 +78,6 @@ def pixmap_from_data_uri(uri):
     return pm
 
 
-def _label(text='', name='', wrap=False):
-    lab = QLabel(text)
-    if name:
-        lab.setObjectName(name)
-    lab.setWordWrap(wrap)
-    return lab
-
-
 def _button(text, slot=None, name='', tip='', icon=None):
     b = QPushButton(text)
     if name:
@@ -99,12 +92,6 @@ def _button(text, slot=None, name='', tip='', icon=None):
     if slot:
         b.clicked.connect(slot)
     return b
-
-
-def _clear():
-    w = QWidget()
-    w.setObjectName('clear')
-    return w
 
 
 # ---------------------------------------------------------------- 小部件
@@ -186,7 +173,7 @@ class PanTree(QTreeWidget):
         for e in entries:
             it = QTreeWidgetItem([e['name'], '' if e.get('isDir') else fmt_bytes(e.get('size', -1))])
             it.setData(0, self.ENTRY, e)
-            it.setToolTip(0, e.get('path') or e['name'])
+            it.setToolTip(0, ui.plain_tip(e.get('path') or e['name']))
             flags = Qt.ItemIsEnabled | Qt.ItemIsUserCheckable
             if e.get('isDir'):
                 flags |= Qt.ItemIsAutoTristate
@@ -642,7 +629,7 @@ class PanCard(Card):
                 col.addLayout(line)
                 col.addStretch(1)
                 act.addWidget(_button('移除', self.remove, 'ghost'))
-                if '代理' in self.error:           # 连不上 Mega、PikPak：要开代理
+                if error_code(self.error) == 'proxy':           # 连不上 Mega、PikPak：要开代理
                     act.addWidget(_button('代理设置', lambda: self.win._open_settings('network'), icon='globe'))
                 act.addWidget(_button('重试', lambda: self.open(), icon='refresh'))
             col.addLayout(act)
@@ -873,21 +860,20 @@ class PanCard(Card):
     def _update_folder_btn(self):
         d = self.save_dir
         self.folder_btn.setText(os.path.basename(d.rstrip('\\/')) or d)
-        self.folder_btn.setToolTip(f'保存到：{d}\n（会按分享里的文件夹结构保存）')
+        self.folder_btn.setToolTip(ui.plain_tip(f'保存到：{d}\n（会按分享里的文件夹结构保存）'))
 
     def _folder_menu(self):
-        m = ui.popup_menu(self.win)
-        head = m.addAction(self.save_dir)
-        head.setEnabled(False)
-        m.addSeparator()
-        m.addAction(icons.icon('folder', c('text2')), '打开文件夹', lambda: reveal(self.save_dir))
-        m.addAction(icons.icon('settings', c('text2')), '更改保存位置…', self._choose_dir)
-        m.exec(self.folder_btn.mapToGlobal(QPoint(0, self.folder_btn.height() + 4)))
+        ui.folder_menu(self.win, self.folder_btn, self.save_dir, lambda: reveal(self.save_dir),
+                       self._choose_dir, self._set_dir)
 
     def _choose_dir(self):
         d = QFileDialog.getExistingDirectory(self.win, '选择保存位置', self.save_dir)
         if d:
-            self.save_dir = os.path.normpath(d)
+            self._set_dir(os.path.normpath(d))
+
+    def _set_dir(self, d):
+        if ui.use_folder(self.win, d):
+            self.save_dir = d
             self._update_folder_btn()
 
     def _menu(self, pos):
@@ -951,7 +937,7 @@ class PanCard(Card):
                 self.add_label.setText('')
                 self._update_summary()
             if err:
-                if '过期' in err and shiboken6.isValid(self):
+                if error_code(err) == 'session_expired' and shiboken6.isValid(self):
                     self.win.notify('解析结果过期了，已重新打开分享，请再点一次下载', 'error')
                     self.open()
                 else:
@@ -1003,12 +989,14 @@ def failed_reason(tasks, most=3):
 class PanBatchView(Card):
     """一批网盘下载。compact=True：解析页卡片里的一行进度；否则是「下载」页里的一张卡片（可以展开看每个文件）。"""
 
-    MAX_FILES = 200
+    PAGE_SIZE = 50
 
     def __init__(self, win, batch, compact):
         super().__init__(radius=14, fill=None if compact else 'surface', border=None if compact else 'border')
         self.win, self.batch, self.compact = win, batch, compact
         self.expanded = False
+        self.page = 0
+        self.file_rows = []
         self.b1 = IconButton('pause', '暂停', size=30, icon_size=17)
         self.b2 = IconButton('x', '删除任务', size=30, icon_size=17)
         self.b3 = IconButton('folder', '打开所在文件夹', size=30, icon_size=17)
@@ -1081,6 +1069,21 @@ class PanBatchView(Card):
             h.addLayout(col, 1)
             h.addLayout(btns)
             outer.addLayout(h)
+            self.pager = QWidget()
+            pages = QHBoxLayout(self.pager)
+            pages.setContentsMargins(0, 0, 0, 0)
+            pages.setSpacing(6)
+            self.first_page = _button('首页', lambda: self._page(0))
+            self.prev_page = _button('上一页', lambda: self._page(self.page - 1))
+            self.page_label = _label('', 'meta')
+            self.next_page = _button('下一页', lambda: self._page(self.page + 1))
+            self.last_page = _button('末页', lambda: self._page(len(batch.task_ids)))
+            pages.addStretch()
+            for button in (self.first_page, self.prev_page, self.page_label, self.next_page, self.last_page):
+                pages.addWidget(button)
+            pages.addStretch()
+            self.pager.hide()
+            outer.addWidget(self.pager)
             self.files_box = QVBoxLayout()
             self.files_box.setContentsMargins(126, 0, 0, 0)
             self.files_box.setSpacing(0)
@@ -1122,23 +1125,37 @@ class PanBatchView(Card):
                                '收起' if self.expanded else '查看每个文件')
         self._render_files()
 
+    def _page(self, page):
+        self.page = page
+        self._render_files()
+
     def _render_files(self):
-        if self.files_box is None:
+        if self.compact:
             return
-        while self.files_box.count():
-            w = self.files_box.takeAt(0).widget()
-            if w:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-        if not self.expanded:
-            return
-        order = {FAILED: 0, RUNNING: 1, QUEUED: 2, PAUSED: 3, COMPLETED: 4}
-        tasks = sorted(self.batch.tasks(self.win.pan), key=lambda t: (order.get(t.get('status'), 5), t.get('name', '')))
-        for t in tasks[:self.MAX_FILES]:
-            self.files_box.addWidget(_FileRow(self.win, t))
-        if len(tasks) > self.MAX_FILES:
-            self.files_box.addWidget(_label(f'…还有 {len(tasks) - self.MAX_FILES} 个文件', 'meta'))
+        # 按入队顺序固定位置，不能每次状态变化都把失败项搬到前面。
+        tasks = self.batch.tasks(self.win.pan)
+        last = max(0, (len(tasks) - 1) // self.PAGE_SIZE)
+        self.page = min(last, max(0, self.page))
+        show = self.expanded and len(tasks) > 1
+        self.pager.setVisible(show and last > 0)
+        if show and last:
+            self.page_label.setText(f'{self.page + 1} / {last + 1}')
+            for b in (self.first_page, self.prev_page):
+                b.setEnabled(self.page > 0)
+            for b in (self.next_page, self.last_page):
+                b.setEnabled(self.page < last)
+        start = self.page * self.PAGE_SIZE
+        visible = tasks[start:start + self.PAGE_SIZE] if show else []
+        while len(self.file_rows) < len(visible):
+            row = _FileRow(self.win)
+            self.files_box.addWidget(row)
+            self.file_rows.append(row)
+        for i, row in enumerate(self.file_rows):
+            if i < len(visible):
+                row.bind(visible[i])
+                row.show()
+            else:
+                row.hide()
 
     def refresh(self):
         eng = self.win.pan
@@ -1154,18 +1171,23 @@ class PanBatchView(Card):
             if st['size'] and not st['unknown_size']:
                 bits.append(fmt_bytes(st['size']))
             cloud_text, _ = self.win.cloud_status(f'batch:{b.id}')
-            if not cloud_text and getattr(self.win, '_cloud_flags', None) and b.id in self.win._cloud_flags:
+            if not cloud_text and getattr(self.win, '_cloud_flags', None) and self.win._cloud_flags.get(str(b.id)) == self.win.cloud_account():
                 cloud_text = '下完后上传云盘'
             bits.append(cloud_text)
             self.tag.set_full_text(' · '.join(x for x in bits if x), b.save_dir)
-        if not total:
+        if b.removing or not total:
             role, text = 'text3', '等待中' if not eng.alive else '任务已删除'
+            if b.removing:
+                text = '正在移除'
+            elif b.remove_failed:
+                role, text = 'err', '未确认移除，请重试'
             self.bar.set_state(0, 'text4')
             self.status.setText(text)
             self.detail.set_full_text('')
             self.reason.hide()
             self.login_btn.hide()
             self.b1.setEnabled(False)
+            self._render_files()
             self._style_status(role)
             return
         self.b1.setEnabled(True)
@@ -1220,7 +1242,7 @@ class PanBatchView(Card):
             self.reason.setText(reason)
         self.reason.setVisible(bool(reason))
         self.login_btn.setVisible(bool(st['failed'] and not st['active'] and b.provider in LOGIN_PROVIDERS and
-                                       any(t.get('needLogin') for t in b.tasks(eng) if t.get('status') == FAILED)))
+                                       any(needs_login(t) for t in b.tasks(eng) if t.get('status') == FAILED)))
         if self.expanded:
             self._render_files()
 
@@ -1231,17 +1253,61 @@ class PanBatchView(Card):
 class _FileRow(QWidget):
     """批次展开后的一个文件：名字、状态，失败的可以单独重试。"""
 
-    def __init__(self, win, t):
+    def __init__(self, win):
         super().__init__()
+        self.win = win
+        self.task_id = None
+        self._shown = None
+        self._pressed = None
         h = QHBoxLayout(self)
         h.setContentsMargins(0, 3, 0, 3)
         h.setSpacing(8)
-        ic = QLabel()
-        ic.setPixmap(icons.pixmap(file_icon(t.get('name', '')), c('text3'), 15))
-        h.addWidget(ic)
-        name = ElidedLabel(t.get('name', ''), 'meta')
-        name.set_full_text(t.get('name', ''), t.get('filePath') or t.get('saveDir', ''))
-        h.addWidget(name, 1)
+        self.icon = QLabel()
+        self.name = ElidedLabel('', 'meta')
+        self.state = ElidedLabel('', 'meta')
+        self.state.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.state.setMaximumWidth(240)
+        self.action = IconButton('refresh', '重试', size=24, icon_size=14)
+        self.action.pressed.connect(self._press)
+        self.action.clicked.connect(self._act)
+        h.addWidget(self.icon)
+        h.addWidget(self.name, 1)
+        h.addWidget(self.state)
+        h.addWidget(self.action)
+        self.setMinimumHeight(30)
+
+    def _press(self):
+        self._pressed = self._shown[:4]
+
+    def hideEvent(self, event):
+        self._pressed = None
+        super().hideEvent(event)
+
+    def _act(self):
+        pressed, self._pressed = self._pressed, None
+        if not pressed or pressed != self._shown[:4]:
+            return
+        t = self.win.pan.tasks.get(self.task_id)
+        if not t or (t.get('id'), t.get('status'), t.get('name'), t.get('filePath')) != pressed:
+            return
+        if t.get('status') == FAILED:
+            self.win.pan.call('resume', {'id': t['id']})
+        elif t.get('status') == COMPLETED and t.get('filePath'):
+            reveal(t['filePath'])
+
+    def bind(self, t):
+        # 进度事件会原地改字典，要比对值的快照。
+        shown = tuple(t.get(k) for k in ('id', 'status', 'name', 'filePath', 'saveDir', 'size', 'downloaded', 'phase', 'error'))
+        if shown == self._shown:
+            return
+        old, self._shown = self._shown, shown
+        if old and old[:4] != shown[:4]:
+            self._pressed = None
+        self.task_id = t['id']
+        name = t.get('name', '')
+        if not old or old[2] != name:
+            self.icon.setPixmap(icons.pixmap(file_icon(name), c('text3'), 15))
+        self.name.set_full_text(name, t.get('filePath') or t.get('saveDir') or name)
         s = t.get('status')
         size = t.get('size') or 0
         if s == COMPLETED:
@@ -1255,22 +1321,14 @@ class _FileRow(QWidget):
             text, role = '已暂停', 'text3'
         else:
             text, role = '等待中', 'text3'
-        st = ElidedLabel(text, 'meta')
-        # ElidedLabel 默认不要求宽度（Ignored），和文件名（占满剩余宽度）放在一行时会被挤到只剩「…」：
-        # 状态按文字本身的宽度显示（最宽 300），文件名用剩下的
-        st.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-        st.setMaximumWidth(300)
-        st.setStyleSheet(f'color: {c(role).name()};')
-        st.set_full_text(text, t.get('error') or text)
-        h.addWidget(st)
-        if s == FAILED:
-            b = IconButton('refresh', '重试', size=24, icon_size=14)
-            b.clicked.connect(lambda: win.pan.call('resume', {'id': t['id']}))
-            h.addWidget(b)
-        elif s == COMPLETED and t.get('filePath'):
-            b = IconButton('folder', '打开所在文件夹', size=24, icon_size=14)
-            b.clicked.connect(lambda: reveal(t['filePath']))
-            h.addWidget(b)
+        self.state.set_full_text(text, t.get('error') or text)
+        if not old or old[:4] != shown[:4]:
+            self.state.setStyleSheet(f'color: {c(role).name()};')
+            if s == FAILED:
+                self.action.set_icon('refresh', '重试')
+            elif s == COMPLETED:
+                self.action.set_icon('folder', '打开所在文件夹')
+            self.action.setVisible(s == FAILED or (s == COMPLETED and bool(t.get('filePath'))))
 
 
 # ---------------------------------------------------------------- 扫码登录 / 验证码
@@ -1512,22 +1570,30 @@ class PanMixin:
         self.pan.progress.connect(lambda _: self._pan_refresh_views())
         self.pan.add_progress.connect(self._pan_on_add_progress)
         self.pan.captcha.connect(self._pan_on_captcha)
-        self.pan.failed.connect(lambda msg: self._append_log('error', f'网盘：{msg}'))
+        self.pan.failed.connect(self._pan_failed)
         self.pan.ready.connect(self._pan_on_ready)
         if self.history:
             for row in self.history.batches(('active', 'done')):
                 self.pan_batches[row['id']] = Batch(row)
         QTimer.singleShot(300, lambda: self.pan.start(self.settings.download_dir))
 
+    def _pan_failed(self, msg):
+        self._append_log('error', f'网盘：{msg}')
+        self.notice.show_notice(msg if self.pan.alive else '网盘解析组件未运行', '重试', self._pan_retry_engine)
+
+    def _pan_retry_engine(self):
+        self.pan.retry(self.settings.download_dir)
+
     def _pan_on_ready(self, data):
+        if self.notice._on_click == self._pan_retry_engine:
+            self.notice.hide()
+        if data.get('loginWarning'):
+            self.notice.show_notice(data['loginWarning'])
         self._pan_apply_proxy()
         for b in sorted(self.pan_batches.values(), key=lambda x: x.ts):
-            if b.state == 'done' and not getattr(self, '_pan_started', False):
+            if b.state == 'done' and not getattr(self, '_pan_started', False) and str(b.id) not in self._cloud_flags:
                 # 上次就已经全部下完的批次：和视频一样，重新打开软件后不再列在「下载」页（下载历史里还有）
-                self.pan.call('removeMany', {'ids': list(b.task_ids), 'deleteFile': False})
-                if self.history and b.id > 0:
-                    self.history.update_batch(b.id, state='cleared')
-                self.pan_batches.pop(b.id, None)
+                self.pan_clear_batch(b)
                 continue
             self._pan_add_view(b)
         self._pan_started = True
@@ -1659,6 +1725,8 @@ class PanMixin:
         self._refresh_status()
 
     def _pan_on_tasks(self, updated, removed):
+        if self.pan.tasks_loaded and self.notice._on_click == self._pan_retry_engine:
+            self.notice.hide()
         self._pan_check_batches()
         self._pan_refresh_views()
 
@@ -1667,6 +1735,12 @@ class PanMixin:
         if not self.pan.alive or not self.pan.tasks_loaded:
             return
         for b in list(self.pan_batches.values()):
+            if b.removing or (b.remove_failed and not b.tasks(self.pan)):
+                continue
+            if b.state == 'done' and str(b.id) in self._cloud_flags:
+                tasks = b.tasks(self.pan)
+                if tasks and len(tasks) == len(b.task_ids) and all(t.get('status') == COMPLETED for t in tasks):
+                    self.cloud_batch_finished(b)
             if b.state != 'active':
                 continue
             st = b.stats(self.pan)
@@ -1685,7 +1759,8 @@ class PanMixin:
                     self.history.update_batch(b.id, state='done')
                 what = {'telegram': 'Telegram', 'torrent': 'BT '}.get(b.provider, '网盘')
                 self.notify(f'{what}下载完成：{b.title}', 'ok')
-                self.cloud_batch_finished(b)
+                if st['total'] == len(b.task_ids):
+                    self.cloud_batch_finished(b)
                 if self.settings.notify_done and not self.isActiveWindow():
                     self._tray_message(f'{what}下载完成', f'{b.title}（{st["files"]} 个文件）')
                 if self.settings.notify_sound:
@@ -1716,13 +1791,33 @@ class PanMixin:
 
     def pan_clear_batch(self, b):
         """从下载列表里移除（文件保留）。"""
-        ids = list(b.task_ids)
-        self.pan.call('removeMany', {'ids': ids, 'deleteFile': False})
-        b.state = 'done' if b.record_id else 'cleared'
-        if self.history and b.id > 0:
-            self.history.update_batch(b.id, state='cleared')
-        self.pan_batches.pop(b.id, None)
-        self._pan_drop_views(b.id)
+        self._pan_remove_batch(b, False)
+
+    def _pan_remove_batch(self, b, delete_files):
+        if b.removing or self.pan_batches.get(b.id) is not b:
+            return
+        b.removing, b.remove_failed = True, False
+        self._pan_refresh_views()
+
+        def finish(_result, error):
+            if not b.removing or self.pan_batches.get(b.id) is not b:
+                return
+            b.removing = False
+            if error:
+                b.remove_failed = True
+                self._pan_add_view(b)
+                self._pan_refresh_views()
+                self.notify(f'未能确认移除，请核对任务和文件后重试：{error}', 'error')
+                return
+            if self.history and b.id > 0:
+                self.history.update_batch(b.id, state='cleared')
+            if str(b.id) in self._cloud_flags:
+                self.cloud_flag_batch(b.id, False)
+            b.state = 'done' if b.record_id else 'cleared'
+            self.pan_batches.pop(b.id, None)
+            self._pan_drop_views(b.id)
+
+        self.pan.call('removeMany', {'ids': list(b.task_ids), 'deleteFile': bool(delete_files)}, finish)
 
     def pan_delete_batch(self, b, delete_files=None):
         st = b.stats(self.pan)
@@ -1734,11 +1829,7 @@ class PanMixin:
             if choice not in ('keep', 'drop'):
                 return
             delete_files = choice == 'drop'
-        self.pan.call('removeMany', {'ids': list(b.task_ids), 'deleteFile': bool(delete_files)})
-        if self.history and b.id > 0:
-            self.history.update_batch(b.id, state='cleared')
-        self.pan_batches.pop(b.id, None)
-        self._pan_drop_views(b.id)
+        self._pan_remove_batch(b, delete_files)
 
     def pan_batch_menu(self, b, pos):
         m = ui.popup_menu(self)
@@ -1757,7 +1848,7 @@ class PanMixin:
         m.addAction(ic('copy'), '复制分享链接', lambda: QGuiApplication.clipboard().setText(b.url))
         m.addAction(ic('refresh'), '重新解析这个分享', lambda: self._submit_text(b.url))
         if st['done']:
-            self.cloud_menu(m, b.done_paths(self.pan), lambda: self.cloud_upload_batch(b, manual=True))
+            self.cloud_batch_menu(m, b)
             if self.cloud and (self.cloud.group_state(f'batch:{b.id}') or ('',))[0] == 'failed':
                 m.addAction(ic('refresh'), '重试上传到云盘', lambda: self.cloud_retry(f'batch:{b.id}'))
         m.addSeparator()
@@ -1806,7 +1897,7 @@ class PanMixin:
             self.pan_recheck_cards(provider)
             # 之前因为没登录、登录失效而失败的：登录好了接着下，不用一个个点重试
             again = [t['id'] for t in self.pan.tasks.values()
-                     if t.get('provider') == provider and t.get('status') == FAILED and t.get('needLogin')]
+                     if t.get('provider') == provider and t.get('status') == FAILED and needs_login(t)]
             if again:
                 self.pan.call('resumeMany', {'ids': again})
             if after:

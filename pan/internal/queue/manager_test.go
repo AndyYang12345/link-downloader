@@ -27,9 +27,13 @@ import (
 type fileServer struct {
 	data   []byte
 	name   string
-	slow   time.Duration // 每 32KB 睡多久
+	slow   time.Duration // 每 32KB 睡多久。开始用以后要改，用 setSlow
 	status int
+	mu     sync.Mutex // 管 slow：测试改它的时候，上一个请求可能还没收尾
 }
+
+func (s *fileServer) setSlow(d time.Duration) { s.mu.Lock(); s.slow = d; s.mu.Unlock() }
+func (s *fileServer) nap() time.Duration      { s.mu.Lock(); defer s.mu.Unlock(); return s.slow }
 
 func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.status != 0 {
@@ -62,12 +66,12 @@ func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if _, err := w.Write(body[off:e]); err != nil {
 			return
 		}
-		if s.slow > 0 {
+		if nap := s.nap(); nap > 0 {
 			w.(http.Flusher).Flush()
 			select {
 			case <-r.Context().Done():
 				return
-			case <-time.After(s.slow):
+			case <-time.After(nap):
 			}
 		}
 	}
@@ -225,7 +229,7 @@ func TestPauseResume(t *testing.T) {
 	if paused.Downloaded <= 0 || paused.Downloaded >= int64(len(fs.data)) {
 		t.Fatalf("暂停时的进度不对：%d", paused.Downloaded)
 	}
-	fs.slow = 0
+	fs.setSlow(0)
 	if err := m.Resume(v.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +250,7 @@ func TestResumeAfterRestart(t *testing.T) {
 	m.Close() // 模拟关闭软件
 
 	// 重新打开：任务应该还在，并且自动从断点继续
-	fs.slow = 0
+	fs.setSlow(0)
 	m2 := newManager(t, dataDir, dlDir, newRecorder(), nil)
 	defer m2.Close()
 	list := m2.List()
@@ -364,7 +368,16 @@ func TestNeedLogin(t *testing.T) {
 	}
 	for p, want := range map[string]bool{"gone": true, "none": true, "full": false} {
 		waitFor(t, p+" 失败", func() bool { return status(m, ids[p]) == StatusFailed })
-		if v, _ := m.Get(ids[p]); v.NeedLogin != want || v.Error == "" || v.RetryAt != 0 {
+		v, _ := m.Get(ids[p])
+		b, _ := json.Marshal(v)
+		var wire map[string]any
+		if err := json.Unmarshal(b, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if wire["code"] != map[string]string{"gone": "login_expired", "none": "login_required", "full": "other"}[p] {
+			t.Errorf("%s code=%v", p, wire["code"])
+		}
+		if v.NeedLogin != want || v.Error == "" || v.RetryAt != 0 {
 			t.Errorf("%s：%+v", p, v)
 		}
 	}
@@ -377,7 +390,7 @@ func TestNeedLogin(t *testing.T) {
 	// 重新打开：标记还在；登录好了再试，成不成都不能留着旧标记
 	m2 := newManager(t, dataDir, t.TempDir(), newRecorder(), nil)
 	defer m2.Close()
-	if v, _ := m2.Get(ids["none"]); !v.NeedLogin {
+	if v, _ := m2.Get(ids["none"]); !v.NeedLogin || v.Code != "login_required" {
 		t.Error("重启以后还要知道是因为没登录")
 	}
 	m2.Register("none", refuseLogin{engine.Permanent(errors.New("别的错"))})
@@ -385,7 +398,7 @@ func TestNeedLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "重试后失败", func() bool { v, _ := m2.Get(ids["none"]); return v.Error == "别的错" })
-	if v, _ := m2.Get(ids["none"]); v.NeedLogin {
+	if v, _ := m2.Get(ids["none"]); v.NeedLogin || v.Code != "other" {
 		t.Error("这次不是登录的问题了")
 	}
 }

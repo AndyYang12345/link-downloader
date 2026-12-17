@@ -18,7 +18,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 from . import browser
 
@@ -39,6 +39,11 @@ def _browser_for(url):
     return site_login.browser_for(url)
 
 
+AD = re.compile(r'(?:^|[/._-])(?:ads?|advert|promo|preroll|pre-roll|trailer)(?:[/._-]|$)', re.I)
+_PREVIEW = re.compile(r'(?:^|[/._-])(?:preview|teaser|sample|thumb)(?:[/._-]|$)', re.I)
+_QUALITY = {'quality', 'resolution', 'height', 'width', 'bitrate', 'br', 'definition', 'qn', 'res', 'codec'}
+_IDENTITY = {'id', 'v', 'vid', 'video_id', 'videoid', 'file_id', 'media_id', 'episode', 'asset'}
+_HEIGHT = re.compile(r'(?:^|[/._-])(144|240|360|480|540|576|720|1080|1440|2160|4320)p(?:[/._-]|$)', re.I)
 SMALL = 1_500_000           # 小于 1.5 MB 的单个文件：多半是广告、预览，折叠起来
 
 
@@ -61,14 +66,26 @@ class Resource:
     small: bool = False
     ts: float = 0.0
 
+    def __post_init__(self):
+        if self.kind == 'file' and not self.heights:
+            height = quality_height(self.url)
+            if height:
+                self.heights = [height]
+
+    @property
+    def audio(self):
+        if self.mime == 'audio/unknown':  # 解析后确认播放列表也只有声音
+            return True
+        return self.kind == 'file' and (self.mime.startswith('audio/') or self.label == '音频' or
+                                        _ext(self.url) in ('.mp3', '.m4a', '.ogg', '.wav', '.opus'))
+
     @property
     def host(self):
         return urlparse(self.url).hostname or ''
 
     def stable_id(self):
         """同一个资源（不看地址里会变的签名参数）得到同一个 ID，给下载历史用。"""
-        u = urlparse(self.url)
-        return 'sniff_' + hashlib.sha1(f'{u.hostname}{u.path}'.encode('utf-8', 'replace')).hexdigest()[:12]
+        return 'sniff_' + hashlib.sha1(_addr(self.url).encode('utf-8', 'replace')).hexdigest()[:12]
 
 
 def _ext(url):
@@ -80,13 +97,39 @@ def _ext(url):
 def _template(url):
     """分片地址的「模板」：把数字都换掉。同一个模板出现很多次，就是一堆分片。"""
     u = urlparse(url)
-    return (u.hostname or '') + re.sub(r'\d+', '#', u.path)
+    return (u.hostname or '') + re.sub(r'\d+', '#', u.path) + ':' + str(quality_height(url))
+
+
+def _quality(u):
+    return [(k.lower(), v) for k, v in parse_qsl(u.query)
+            if k.lower() in _QUALITY and re.fullmatch(r'[\w.-]{1,24}', v)]
+
+
+def quality_height(url):
+    u = urlparse(url)
+    for k, v in _quality(u):
+        if k in ('quality', 'height', 'resolution', 'res', 'definition') and re.fullmatch(r'\d{3,4}p?', v.lower()):
+            h = int(v.lower().rstrip('p'))
+            if 100 <= h <= 8640:
+                return h
+    m = _HEIGHT.search(u.path)
+    return int(m[1]) if m else 0
+
+
+def media_group(url):
+    # 合成一组画质时保留资源编号等其他参数。不同视频可能共用同一个播放路径。
+    u = urlparse(url)
+    params = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True)
+              if k.lower() not in _QUALITY and k.lower() not in ('t', 'ts', 'timestamp')]
+    return u.scheme, u.netloc, u.path, u.params, sorted(params)
 
 
 def _addr(url):
-    """不看问号后面的参数：主列表里写的子列表地址常常没有签名，播放器真正请求时会带上 token 之类的参数"""
+    """忽略临时签名和时间戳，保留明确区分清晰度的字段。"""
     u = urlparse(url)
-    return f'{u.hostname}{u.path}'
+    ids = [(k.lower(), v) for k, v in parse_qsl(u.query) if k.lower() in _IDENTITY]
+    variant = urlencode(sorted(_quality(u) + ids))
+    return f'{u.hostname}{u.path}' + ('?' + variant if variant else '')
 
 
 def parse_m3u8(text, base):
@@ -162,7 +205,7 @@ class Sniffer:
         self._by_key = {}
         self._reqs = {}             # (会话, 请求编号) -> {'url', 'headers', 'doc'}
         self._pending = {}          # (会话, 请求编号) -> 等着读内容的播放列表资源
-        self._variant_of = {}       # 子播放列表地址（_addr，不带参数）-> 主列表资源
+        self._variant_of = {}       # 子播放列表地址（_addr，不带签名）-> 主列表资源
         self._templates = {}        # 分片模板 -> 出现次数
         self._segments = set()      # 已认定是分片的模板
         self._root = {}             # 会话 -> 它所属的页面会话
@@ -331,7 +374,9 @@ class Sniffer:
         with self._lock:
             req = self._reqs.get(rid) or {}
             u = urlparse(url)
-            key = f'{kind}:{u.hostname}{u.path}'
+            if AD.search(u.path):
+                return
+            key = f'{kind}:{_addr(url)}'
             if key in self._by_key:
                 return
             if kind == 'file':
@@ -357,7 +402,7 @@ class Sniffer:
             res = Resource(key, kind, url, label, page_url=req.get('doc') or self._page_url.get(root) or self.url,
                            page_title=self.title,
                            headers=dict(req.get('headers') or {}), mime=mime, size=size if kind == 'file' else 0,
-                           small=kind == 'file' and 0 < size < SMALL, ts=time.time(),
+                           small=bool(_PREVIEW.search(u.path)) or kind == 'file' and 0 < size < SMALL, ts=time.time(),
                            live=label == 'FLV' and not size,          # 服务器不说有多大的 FLV：正在播的直播
                            protected=self.drm and kind != 'file')
             if kind in ('hls', 'dash'):

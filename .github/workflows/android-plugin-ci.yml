@@ -52,8 +52,8 @@ jobs:
           if [ -n "$SDKM" ]; then
             yes | "$SDKM" --licenses >/dev/null 2>&1 || true
           fi
-          if [ ! -d "$SDK/ndk" ] || [ -z "$(ls -A "$SDK/ndk" 2>/dev/null)" ]; then
-            "$SDKM" "ndk;27.2.12479018"
+          if [ ! -d "$SDK/ndk/28.2.13676358" ]; then
+            "$SDKM" "ndk;28.2.13676358"
           fi
           ls -la "$SDK/ndk"
 
@@ -62,7 +62,7 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           python -m compileall -q app android/app/src/main/python
-          python -m unittest -v tools.test_core_offline.AndroidSyncListTest
+          PYTHONPATH=tools python -m unittest -v test_consistency.AndroidSyncListTest
 
       - name: 使用 Gradle 构建 Release APK
         working-directory: android
