@@ -104,7 +104,10 @@ private data class MediaCardItem(
 
 private data class MediaSection(val title: String, val items: List<MediaCardItem>)
 private data class MediaCategory(val label: String, val genre: String, val sort: String, val query: String)
-private data class MediaFavFolder(val id: String, val name: String, val items: List<MediaCardItem>)
+private data class MediaFavFolder(
+    val id: String, val name: String, val items: List<MediaCardItem>,
+    val subfolder: String = "", val privateMode: Boolean? = null,
+)
 
 private fun parseCard(o: JSONObject): MediaCardItem = MediaCardItem(
     id = o.optString("id"),
@@ -173,6 +176,10 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
     var historyList by remember { mutableStateOf(listOf<MediaCardItem>()) }
     var downloadSubfolder by remember { mutableStateOf("") }
     var perFavSubfolder by remember { mutableStateOf(false) }
+    var privateSave by remember { mutableStateOf(false) }
+    var favDirTarget by remember { mutableStateOf<MediaFavFolder?>(null) }
+    var favDirInput by remember { mutableStateOf("") }
+    var favPrivateMode by remember { mutableStateOf("follow") }
 
     // 多选模式与悬浮批量栏
     var multiSelect by remember { mutableStateOf(false) }
@@ -203,7 +210,13 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
             if (favArr != null) {
                 for (i in 0 until favArr.length()) {
                     val f = favArr.optJSONObject(i) ?: continue
-                    add(MediaFavFolder(f.optString("id"), f.optString("name"), parseCardArray(f.optJSONArray("items"))))
+                    val priv = if (f.isNull("private")) null else f.optBoolean("private")
+                    add(
+                        MediaFavFolder(
+                            f.optString("id"), f.optString("name"), parseCardArray(f.optJSONArray("items")),
+                            f.optString("subfolder"), priv,
+                        )
+                    )
                 }
             }
         }
@@ -214,6 +227,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
         d.optJSONObject("settings")?.let { st ->
             downloadSubfolder = st.optString("download_subfolder")
             perFavSubfolder = st.optBoolean("per_favorite_subfolder")
+            privateSave = st.optBoolean("private_save")
         }
     }
 
@@ -397,7 +411,8 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
         }
     }
 
-    fun submitDownload(items: List<MediaCardItem>, preferHeight: Int?, autoDownload: Boolean, favName: String = "") {
+    fun submitDownload(items: List<MediaCardItem>, preferHeight: Int?, autoDownload: Boolean,
+                       favName: String = "", favId: String = "") {
         if (items.isEmpty()) return
         val arr = JSONArray()
         items.forEach { arr.put(it.toJson()) }
@@ -406,6 +421,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
             .put("auto_download", autoDownload)
         if (preferHeight != null && preferHeight > 0) args.put("prefer_height", preferHeight)
         if (favName.isNotEmpty()) args.put("favorite_name", favName)
+        if (favId.isNotEmpty()) args.put("favorite_id", favId)
         callApi("download", args) { r ->
             if (r.optBoolean("ok")) {
                 val n = r.optJSONObject("data")?.optInt("submitted", items.size) ?: items.size
@@ -937,6 +953,15 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                 OutlineButton("随机播放") {
                                     playList("favorite", "shuffle", activeFav.id)
                                 }
+                                OutlineButton("目录设置") {
+                                    favDirTarget = activeFav
+                                    favDirInput = activeFav.subfolder
+                                    favPrivateMode = when (activeFav.privateMode) {
+                                        null -> "follow"
+                                        true -> "private"
+                                        false -> "normal"
+                                    }
+                                }
                                 OutlineButton("重命名") {
                                     renameFavTarget = activeFav
                                     renameFavInput = activeFav.name
@@ -1016,8 +1041,13 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         CardBox {
                             Text("独立下载目录", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
                             Spacer(Modifier.height(4.dp))
+                            val shownSub = if (privateSave) {
+                                "." + downloadSubfolder.trim().trimStart('.').ifEmpty { "hanime" }
+                            } else {
+                                downloadSubfolder.ifBlank { "默认" }
+                            }
                             Text(
-                                "下载的视频将保存在宿主下载目录下的指定子目录中（当前位置：${Storage.describe(ctx)}/${downloadSubfolder.ifBlank { "默认" }}）。",
+                                "下载的视频将保存在宿主下载目录下的指定子目录中（当前位置：${Storage.describe(ctx)}/$shownSub）。",
                                 fontSize = 12.sp,
                                 color = P.text3,
                                 lineHeight = 18.sp,
@@ -1042,6 +1072,18 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                 }
                                 Switch(checked = perFavSubfolder, onCheckedChange = { perFavSubfolder = it })
                             }
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("私密保存", fontSize = 14.sp, color = P.text)
+                                    Text("开启后存到隐藏目录（默认 .hanime），关闭存到 hanime；收藏夹可单独覆盖", fontSize = 12.sp, color = P.text3)
+                                }
+                                Switch(checked = privateSave, onCheckedChange = { privateSave = it })
+                            }
                             Spacer(Modifier.height(10.dp))
                             PrimaryButton("保存下载目录设置") {
                                 callApi(
@@ -1050,7 +1092,8 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                         "payload",
                                         JSONObject()
                                             .put("download_subfolder", downloadSubfolder.trim())
-                                            .put("per_favorite_subfolder", perFavSubfolder),
+                                            .put("per_favorite_subfolder", perFavSubfolder)
+                                            .put("private_save", privateSave),
                                     ),
                                 ) { r ->
                                     if (r.optBoolean("ok")) {
@@ -1107,7 +1150,9 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 else -> emptyList()
             }
             val picked = selectedMap.values.toList()
-            val curFavName = if (tab == "favorites") favorites.firstOrNull { it.id == activeFavId }?.name.orEmpty() else ""
+            val curFav = if (tab == "favorites") favorites.firstOrNull { it.id == activeFavId } else null
+            val curFavName = curFav?.name.orEmpty()
+            val curFavId = curFav?.id.orEmpty()
 
             Surface(
                 modifier = Modifier
@@ -1144,13 +1189,13 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                         text = { Text("下载 $label") },
                                         onClick = {
                                             showBatchDownloadMenu = false
-                                            submitDownload(picked, if (h > 0) h else null, autoDownload = true, favName = curFavName)
+                                            submitDownload(picked, if (h > 0) h else null, autoDownload = true, favName = curFavName, favId = curFavId)
                                         },
                                     )
                                 }
                             }
                         }
-                        OutlineButton("加入解析") { submitDownload(picked, null, autoDownload = false, favName = curFavName) }
+                        OutlineButton("加入解析") { submitDownload(picked, null, autoDownload = false, favName = curFavName, favId = curFavId) }
                         OutlineButton("加入列表") {
                             val arr = JSONArray()
                             picked.forEach { arr.put(it.toJson()) }
@@ -1279,6 +1324,64 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 }
             },
             onDismiss = { renameFavTarget = null },
+        )
+    }
+
+    // 收藏夹目录设置弹窗
+    favDirTarget?.let { target ->
+        PluginAlertDialog(
+            title = "收藏夹目录设置",
+            body = "目录名留空时使用全局设置；选择「私密」会在目录名前加 .（例如 精选 / .精选）。",
+            confirm = "保存",
+            dismiss = "取消",
+            extra = {
+                Column {
+                    OutlinedTextField(
+                        value = favDirInput,
+                        onValueChange = { favDirInput = it },
+                        label = { Text("自定义目录名（留空用全局设置）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChipTag("跟随全局", favPrivateMode == "follow") { favPrivateMode = "follow" }
+                        FilterChipTag("私密（.开头）", favPrivateMode == "private") { favPrivateMode = "private" }
+                        FilterChipTag("普通", favPrivateMode == "normal") { favPrivateMode = "normal" }
+                    }
+                }
+            },
+            onConfirm = {
+                val fid = target.id
+                val dir = favDirInput.trim()
+                val priv: Any = when (favPrivateMode) {
+                    "private" -> true
+                    "normal" -> false
+                    else -> JSONObject.NULL
+                }
+                favDirTarget = null
+                callApi(
+                    "library_action",
+                    JSONObject().put("action", "fav_settings").put(
+                        "payload",
+                        JSONObject()
+                            .put("favorite_id", fid)
+                            .put("subfolder", dir)
+                            .put("private", priv),
+                    ),
+                ) { r ->
+                    if (r.optBoolean("ok")) {
+                        r.optJSONObject("data")?.let(::applyLibrary)
+                        vm.toast("已保存收藏夹目录设置")
+                    } else {
+                        vm.toast(r.optString("error", "保存失败"))
+                    }
+                }
+            },
+            onDismiss = { favDirTarget = null },
         )
     }
 

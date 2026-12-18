@@ -55,8 +55,8 @@ def safe_subfolder(raw: Any) -> str:
             continue
         if seg == '..' or ':' in seg:
             return ''
-        clean = ''.join('_' if ch in '<>:"|?*' or ord(ch) < 32 else ch for ch in seg).strip(' .')
-        if not clean or clean in ('.', '..'):
+        clean = ''.join('_' if ch in '<>:"|?*' or ord(ch) < 32 else ch for ch in seg).strip(' ').rstrip('. ')  # 结尾的点和空格 Windows 不允许；开头的点保留（隐藏目录）
+        if not clean or clean in ('.', '..') or clean.strip('.') == '':
             return ''
         parts.append(clean[:80])
         if len(parts) >= 3:

@@ -129,7 +129,7 @@ object Storage {
     private fun sha256(hash: java.security.MessageDigest) =
         "sha256:" + hash.digest().joinToString("") { "%02x".format(it) }
 
-    /** 清洗插件传入的相对子目录：拒绝绝对路径、.. 越界、盘符和非法字符 */
+    /** 清洗插件传入的相对子目录：拒绝绝对路径、.. 越界、盘符和非法字符；保留开头的点（.hanime 这类隐藏目录） */
     fun safeSubfolder(raw: String): String {
         val text = raw.trim().replace('\\', '/')
         if (text.isEmpty() || text.startsWith("/")) return ""
@@ -138,12 +138,20 @@ object Storage {
             val s = seg.trim()
             if (s.isEmpty() || s == ".") continue
             if (s == ".." || ':' in s) return ""
-            val clean = safeName(s, 80)
+            val clean = safeDirName(s, 80)
             if (clean.isEmpty() || clean == "." || clean == "..") return ""
             parts.add(clean)
             if (parts.size >= 3) break
         }
         return parts.joinToString("/")
+    }
+
+    /** 子目录名：和 safeName 一样清洗，但保留开头的点（.hanime 这类隐藏目录） */
+    private fun safeDirName(name: String, limit: Int = 80): String {
+        val clean = name.replace('|', '｜').replace(':', '：').replace('?', '？')
+            .replace(Regex("[\\\\/*\"<>\\r\\n\\t]+"), " ").replace(Regex("\\s{2,}"), " ")
+            .trim().trimEnd('.', ' ').take(limit).let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }
+        return if (clean.isEmpty() || clean.all { it == '.' }) "" else clean
     }
 
     /** 下载好的视频、音频（主文件）：按保存位置存（支持可选相对子目录 subfolder）；GIF 是图片，存到相册（「图片/链接解析下载器」） */
