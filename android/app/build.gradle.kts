@@ -21,7 +21,7 @@ android {
         applicationId = "com.videodl.plugin"      // 与原作者 com.videodl.app 共存，避免签名冲突
         minSdk = 29                 // Android 10+：可以免权限写入「下载」文件夹
         targetSdk = 36
-        versionCode = 24
+        versionCode = 25
         versionName = "2.9.0"
         ndk {
             abiFilters += listOf("arm64-v8a")     // 手机基本都是 arm64，只打这一种，安装包小一半
@@ -56,7 +56,7 @@ android {
 
     buildTypes {
         release {
-            versionNameSuffix = "-plugin.1"
+            versionNameSuffix = "-plugin.2"
             isMinifyEnabled = false      // Python 端按名字回调 Kotlin 方法，混淆会改名导致下载失败
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }

@@ -1,23 +1,24 @@
-# 链接解析下载器 · Linux 插件版
+# 链接解析下载器 · 插件版（Linux / Android）
 
-本仓库是 [link-downloader](https://github.com/MoyerZhang-Claude/link-downloader) 的 Linux fork。当前 `main` 分支是插件版，也是这个 fork 的主开发线：它在原版解析、下载和界面能力的基础上加入 Linux 适配和通用插件宿主，插件包则单独安装、按需启用。
+本仓库是 [link-downloader](https://github.com/MoyerZhang-Claude/link-downloader) 的个人 fork。当前 `main` 分支是插件版，也是这个 fork 的主开发线：它在原版解析、下载和界面能力的基础上加入 Linux 适配和通用插件宿主，并提供 Android 插件版构建，插件包则单独安装、按需启用。
 
-原版（Windows / 安卓）的下载、功能说明和官方帮助以[原作者仓库](https://github.com/MoyerZhang-Claude/link-downloader)为准。本 fork 只维护 Linux 插件版，不发布 Windows / 安卓安装包。
+原版（Windows / 安卓）的下载、功能说明和官方帮助以[原作者仓库](https://github.com/MoyerZhang-Claude/link-downloader)为准。本 fork 维护 Linux 桌面插件版和 Android 插件版，不发布 Windows 安装包。
 
 ## 下载
 
-- [v2.8.1-plugin.4](https://github.com/AndyYang12345/link-downloader/releases/tag/v2.8.1-plugin.4)：当前 Linux 插件版发布，提供以下两个 x86_64 文件：
-  - 便携包：`LinkDownloader-2.8.1-plugin.4-linux-x86_64.tar.gz`。解压整个文件夹后运行 `LinkDownloader/LinkDownloader`。
-  - Debian / Ubuntu 安装包：`link-downloader-plugin_2.8.1+plugin.4-1_amd64.deb`。安装命令：`sudo apt install ./link-downloader-plugin_2.8.1+plugin.4-1_amd64.deb`。
+- [v2.9.0-plugin.2](https://github.com/AndyYang12345/link-downloader/releases/tag/v2.9.0-plugin.2)：当前插件版发布，提供以下文件：
+  - Android (arm64-v8a)：`LinkDownloader-Plugin-2.9.0-plugin.2-arm64-v8a.apk`。Android 10+，包名 `com.videodl.plugin`，可与官方安卓版 `com.videodl.app` 共存安装。
+  - Linux 便携包：`LinkDownloader-2.9.0-plugin.2-linux-x86_64.tar.gz`。解压整个文件夹后运行 `LinkDownloader/LinkDownloader`。
+  - Debian / Ubuntu 安装包：`link-downloader-plugin_2.9.0+plugin.2-1_amd64.deb`。安装命令：`sudo apt install ./link-downloader-plugin_2.9.0+plugin.2-1_amd64.deb`。
 - 后续版本见 [GitHub Releases](https://github.com/AndyYang12345/link-downloader/releases)。
 
-当前 `.deb` 构建于 Ubuntu 24.04 x86_64，要求 glibc 2.38 及以上；其他发行版可使用便携包。详细运行环境、插件安装和数据目录见压缩包内 `README-Linux.txt` 或安装包的 `/usr/share/doc/link-downloader-plugin/`。需要系统 `ffmpeg`，网站登录和验证需要 Chromium 系浏览器。两种包都不需要安装 Python。
+当前 `.deb` 构建于 Ubuntu 24.04 x86_64，要求 glibc 2.38 及以上；其他发行版可使用便携包。详细运行环境、插件安装和数据目录见压缩包内 `README-Linux.txt` 或安装包的 `/usr/share/doc/link-downloader-plugin/`。需要系统 `ffmpeg`，网站登录和验证需要 Chromium 系浏览器。Linux 两个包和 Android APK 都不需要另外安装 Python。
 
 ## 分支说明
 
 | 分支 | 用途 |
 |---|---|
-| `main` | **插件版主开发线（本分支，仓库默认分支）**。包含 Linux 适配、插件宿主和通用插件 API。日常功能开发在这里进行。 |
+| `main` | **插件版主开发线（本分支，仓库默认分支）**。包含 Linux / Android 适配、插件宿主和通用插件 API。日常功能开发在这里进行。 |
 | `linux-port` | **无插件版 Linux 功能复刻分支**。只保留原版功能和 Linux 平台适配，不包含插件宿主；始终作为原版的 Linux 实现维护。 |
 | `upstream-main` | **原作者主线支线**。只跟随上游 `main`，用于同步原作者代码，不加入本 fork 的插件和其他自定义修改。 |
 
@@ -112,15 +113,15 @@ cd pan && go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o b
 ```bash
 .venv/bin/python tools/build_linux.py
 # 可选：指定产物标签
-.venv/bin/python tools/build_linux.py --label 2.8.1-plugin.4
-.venv/bin/python tools/build_deb.py --label 2.8.1-plugin.4
+.venv/bin/python tools/build_linux.py --label 2.9.0-plugin.2
+.venv/bin/python tools/build_deb.py --label 2.9.0-plugin.2
 ```
 
 输出在 `dist/LinkDownloader-<label>-linux-x86_64.tar.gz` 和 `dist/link-downloader-plugin_<Debian 版本>_<架构>.deb`（Debian 版本会把 `-plugin.` 映射为 `+plugin.` 并加 `-1` 修订号）。归档里有冻结后的 `LinkDownloader` 可执行文件、`LICENSE`、`README-Linux.txt`（启动方式、运行环境、输入法和插件安装说明）以及第三方组件许可证；`.deb` 包含同样的程序和输入法插件，并带桌面启动项、图标和文档。目标机器仍需要系统 `ffmpeg`，以及可选的 Chromium 系浏览器；站点插件包本身不随宿主包发布。
 
 构建 `.deb` 需要系统有 `dpkg-deb`（Ubuntu / Debian 默认自带）；当前 CI 在 Ubuntu 24.04 x86_64 上构建，需要 glibc 2.38 及以上。
 
-每次推送和 PR 会在 GitHub Actions 的「插件版 CI/CD」工作流里运行完整离线测试，并构建、烟测这两个 Linux 包；成功后可在该次运行的 Artifacts 里下载。推送 `v*-plugin.*` 标签时，工作流会把 tar.gz 和 `.deb` 自动附加到对应的 GitHub Release（例如 `v2.8.1-plugin.4`）。
+每次推送和 PR 会在 GitHub Actions 的「插件版 CI/CD」工作流里运行完整离线测试，并构建、烟测这两个 Linux 包；成功后可在该次运行的 Artifacts 里下载。推送 `v*-plugin.*` 标签时，工作流会把 tar.gz 和 `.deb` 自动附加到对应的 GitHub Release（例如 `v2.9.0-plugin.2`）；同一标签也会触发 Android APK 构建并附加到同一个 Release。
 
 ## 使用
 
@@ -152,7 +153,7 @@ cd pan && go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o b
 
 ## 来源与责任
 
-本仓库是 [MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader) 的个人 Linux fork。原项目的代码、界面、图标、文档和名称归原作者及相应权利人所有；本仓库只包含 Linux 适配、插件宿主、Linux 构建与分发等修改。
+本仓库是 [MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader) 的个人 fork。原项目的代码、界面、图标、文档和名称归原作者及相应权利人所有；本仓库只包含 Linux / Android 适配、插件宿主以及 Linux 与 Android 构建分发等修改。
 
 如果认为上游源代码或原项目提供的内容侵犯了您的合法权益，请向代码上游提供者反馈。本仓库维护者只对本 fork 中新增或修改的部分负责。
 
