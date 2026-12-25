@@ -1,8 +1,12 @@
 """创建下载会话，选择连接，处理分片超时。"""
 import collections
+import io
 import logging
+import os
+import re
+import time
 import urllib.parse
-from .. import fastdl, fragfix, core
+from .. import bilibili, fastdl, fragfix, core
 
 
 def ydl_opener(ydl):
@@ -44,10 +48,23 @@ page_fetch = None       # 用真的浏览器打开网页拿源码的函数（见
 def new_ydl(opts, cookies=()):
     """cookies：只给这一次用的额外 Cookie（网页嗅探到的资源，带着浏览器里那个页面的 Cookie）。"""
     y = core.yt()
+    if os.name == 'nt' and opts.get('ffmpeg_location'):
+        # 仅解析时内核也会为默认清晰度检测 ffmpeg，第一次下载之前就要能处理超时。
+        from .. import ffprog
+        ffprog.install()
     y.extractors.page_fetch = core.page_fetch
     from_browser = opts.pop(core._BROWSER_KEY, None)
     no_login = opts.pop(core._NO_LOGIN_KEY, ())
     ydl = y.YoutubeDL(opts, auto_init=False)
+    stopped = opts.get('vd_reparse_stop')
+    if stopped and opts.get('cookiefile'):
+        # yt-dlp 关闭时会回写文件。迟到的旧会话不能覆盖暂停后新导入的登录。
+        save = ydl.save_cookies
+
+        def save_if_current():
+            if not stopped():
+                save()
+        ydl.save_cookies = save_if_current
     try:
         if hasattr(y.extractors, 'check_patch'):
             y.extractors.check_patch('urlopen')
@@ -70,6 +87,53 @@ _old_tls = set()        # 只会老式加密的服务器（主机名）
 _FRAG_TIMEOUTS = (10, 20, 30)
 
 
+def _read_manifest(req, urlopen, stop, retry):
+    """原生 HLS 在分片循环前一次读完整张清单，拼第一片之前要一次解密的密钥。连接和读正文都可能中断，只重取这一样。"""
+    from yt_dlp.networking import Response
+    from yt_dlp.networking.exceptions import ProxyError, SSLError, TransportError
+
+    def read():
+        with urlopen(req.copy()) as response:
+            if stop():
+                raise fastdl.Cancelled()
+            return Response(io.BytesIO(response.read()), response.url, response.headers,
+                            response.status, response.reason, response.extensions)
+
+    retries = 2
+    for n in range(retries + 1):
+        if stop():
+            raise fastdl.Cancelled()
+        try:
+            return fastdl.cancellable(read, stop)
+        except (ProxyError, SSLError):
+            raise
+        except (TransportError, TimeoutError, ConnectionError):
+            if n == retries:
+                raise
+            if stop() or not retry(n + 1, retries):
+                raise fastdl.Cancelled() from None
+
+
+def _bili_name(send):
+    """问 B站 的时候报什么名字，见 bilibili.ask_again"""
+    from yt_dlp.networking.exceptions import HTTPError
+
+    def ask(req):
+        if not bilibili.is_bilibili(urllib.parse.urlsplit(getattr(req, 'url', '')).hostname):
+            return send(req)
+        bilibili.use_own_name(req.url, req.headers)
+        while True:                             # 最多两次：换过名字的不会再叫它问
+            try:
+                r = send(req)
+                bilibili.ask_again(r.url, r.status, req.headers)
+                return r
+            except HTTPError as e:
+                if not bilibili.ask_again(e.response.url, e.status, req.headers):
+                    raise
+                e.response.close()
+    return ask
+
+
 def _patch_urlopen(ydl):
     """1. 有的服务器（斗鱼直播、一些小网站的 CDN）只会老式加密：浏览器连得上，yt-dlp 默认不肯，报「Try using --legacy-server-connect」。
     碰到了就换兼容的方式再连一次，并记住它。只对这一个服务器这样，证书照样检查。
@@ -80,10 +144,18 @@ def _patch_urlopen(ydl):
     send = ydl.urlopen
     if not callable(send):
         raise TypeError('urlopen 不可用')
+    send = _bili_name(send)
     asked = collections.Counter()
     downloading = ydl.params.get('vd_frag') is not None
+    stop = ydl.params.get('vd_cancel')
+    manifests = ydl.params.get('vd_manifests')
+    stop_http = ydl.params.get('vd_cancel_http')  # 所有请求都能马上停：没有回应的服务器要等 10 到 20 秒才超时
+    # 过期重解析的等待由调用方打断，旧解析器返回后不能发起后续请求。
+    stop_request = ydl.params.get('vd_reparse_stop') or stop_http
 
     def urlopen(req):
+        if stop_request and stop_request():
+            raise fastdl.Cancelled()
         req = Request(req) if isinstance(req, str) else req
         if not isinstance(req, Request):
             return send(req)
@@ -98,19 +170,45 @@ def _patch_urlopen(ydl):
         try:
             return send(req)
         except RequestError as e:
+            if getattr(e, 'status', 0) == 416 and re.fullmatch(r'bytes=\d+-', req.headers.get('Range') or ''):
+                # 上次正好收满、没来得及改名就停了。yt-dlp 接着会不带 Range 再问一次有多大，对得上就算下好了；可它两次用的是
+                # 同一份请求头，不把这一行去掉，第二次还是 416，这一片就再也下不下来
+                del req.headers['Range']
             if known or 'legacy-server-connect' not in str(e):
                 raise
+        if stop_request and stop_request():
+            raise fastdl.Cancelled()
         _old_tls.add(host)
         ydl.write_debug(f'{host} 只支持老式加密，换兼容的方式连')
         req.extensions['legacy_ssl'] = True
         return send(req)
-    stop = ydl.params.get('vd_cancel')
 
     def interruptible(req):
-        if not fragfix.requesting_fragment():
+        state = fragfix.requesting_fragment()
+        fragment = stop and state
+        req = Request(req) if isinstance(req, str) else req
+        if (manifests and not fragment and isinstance(req, Request) and req.method == 'GET' and 'Range' not in req.headers
+                and (req.url in manifests or fragfix.joining())):
+            return _read_manifest(req, urlopen, stop, ydl.params['vd_manifest_retry'])
+        if not (fragment or stop_http):
             return urlopen(req)
-        if stop():
+
+        def stopped():
+            return (stop_http and stop_http()) or (fragment and stop())
+        if stopped():
             raise fastdl.Cancelled()
-        response = fastdl.cancellable(lambda: urlopen(req), stop, lambda r: r.close())
-        return fastdl.InterruptibleResponse(response, stop)
-    ydl.urlopen = interruptible if stop else urlopen
+        on_stall, began = state and ydl.params.get('vd_on_stall'), time.monotonic()
+
+        def waiting():
+            if on_stall and state.pace.silent(began):
+                on_stall()
+            return stopped()
+        response = fastdl.cancellable(lambda: urlopen(req), waiting, lambda r: r.close())
+        if not isinstance(req, Request):
+            return fastdl.InterruptibleResponse(response, stopped)
+        again, size = fastdl.continuation(req, response, urlopen) if state else (None, 0)
+        if pieces := fastdl.in_pieces(req, response, urlopen):
+            response, again, size = pieces, None, 0
+        return fastdl.InterruptibleResponse(response, stopped, again, state and state.pace, size, on_stall)
+    interruptible.raw = urlopen     # 多连接下载自己管停下和换连接，不用再包一层
+    ydl.urlopen = interruptible if stop or stop_http else urlopen

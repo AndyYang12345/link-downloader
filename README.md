@@ -4,9 +4,11 @@
 
 原版（Windows / 安卓）的下载、功能说明和官方帮助以[原作者仓库](https://github.com/MoyerZhang-Claude/link-downloader)为准。本 fork 维护 Linux 桌面插件版和 Android 插件版，不发布 Windows 安装包。
 
+当前源码基于上游 **v2.9.7**，包含 UC、迅雷云盘、Telegram 私聊附件和安卓版任务恢复。上游的 Windows AI 助手暂未移植到 Linux。
+
 ## 下载
 
-- [v2.9.0-plugin.2](https://github.com/AndyYang12345/link-downloader/releases/tag/v2.9.0-plugin.2)：当前插件版发布，提供以下文件：
+- [v2.9.0-plugin.2](https://github.com/AndyYang12345/link-downloader/releases/tag/v2.9.0-plugin.2)：此前发布的插件版，提供以下文件：
   - Android (arm64-v8a)：`LinkDownloader-Plugin-2.9.0-plugin.2-arm64-v8a.apk`。Android 10+，包名 `com.videodl.plugin`，可与官方安卓版 `com.videodl.app` 共存安装。
   - Linux 便携包：`LinkDownloader-2.9.0-plugin.2-linux-x86_64.tar.gz`。解压整个文件夹后运行 `LinkDownloader/LinkDownloader`。
   - Debian / Ubuntu 安装包：`link-downloader-plugin_2.9.0+plugin.2-1_amd64.deb`。安装命令：`sudo apt install ./link-downloader-plugin_2.9.0+plugin.2-1_amd64.deb`。
@@ -19,10 +21,11 @@
 | 分支 | 用途 |
 |---|---|
 | `main` | **插件版主开发线（本分支，仓库默认分支）**。包含 Linux / Android 适配、插件宿主和通用插件 API。日常功能开发在这里进行。 |
+| `android-plugin` | 跟随 `main` 的 Android 插件版，保留独立包名和插件目录设置。 |
 | `linux-port` | **无插件版 Linux 功能复刻分支**。只保留原版功能和 Linux 平台适配，不包含插件宿主；始终作为原版的 Linux 实现维护。 |
 | `upstream-main` | **原作者主线支线**。只跟随上游 `main`，用于同步原作者代码，不加入本 fork 的插件和其他自定义修改。 |
 
-- 插件功能（设置里的「插件」、插件页面、插件 API 等）只在 `main` 提供，不在 `linux-port`。
+- 插件功能（设置里的「插件」、插件页面、插件 API 等）在 `main` 和 `android-plugin` 提供，不在 `linux-port`。
 - 想使用不带插件的 Linux 版，请切到 `linux-port` 分支。
 - 不再把插件改动合并进 `linux-port`；两条分支分别维护，上游同步通过 `upstream-main` 进行。
 
@@ -56,11 +59,12 @@
   - `yt-dlp-ejs==0.9.0`
   - `curl_cffi==0.16.3`
   - `PySide6-Essentials==6.12.0`
+  - `requests==2.34.2`
   - `segno==1.6.6`
   - `zxing-cpp==3.2.2`
 - **可选组件**：
   - Chromium 系浏览器（Edge、Chrome、Chromium、Brave、Vivaldi）：用于网站登录、网页嗅探和插件的站点验证窗口。ffmpeg、Python 包之外不需要额外 Python 依赖。
-  - Node.js 或 Deno：YouTube 等需要 JS 验证的站点会用 yt-dlp-ejs；软件也能自行下载 Deno 组件。
+  - Node.js 或 Deno：YouTube 等需要 JS 验证的站点会用 yt-dlp-ejs，Linux 使用系统安装的组件。
   - Go 1.27+：只有需要网盘、Telegram 或磁力功能、必须在本机编译 `pan/bin/pan-engine` 时才需要。
   - `ffmpeg` 不在时，高清视频（需要合并音视频）会无法下载；Ubuntu / Debian 可用 `sudo apt install ffmpeg`。
 
@@ -105,7 +109,7 @@ sudo apt install cmake ninja-build pkg-config extra-cmake-modules gettext \
 .venv/bin/pip install -r requirements-ime-build.txt
 .venv/bin/python tools/build_fcitx5_plugin.py --install
 # 需要 Go 1.27+：
-cd pan && go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o bin/pan-engine ./cmd/pan-engine && cd ..
+cd pan && go build -tags nowebtorrent,purego_utp,nosqlite -trimpath -ldflags "-s -w" -o bin/pan-engine ./cmd/pan-engine && cd ..
 ```
 
 然后执行：
@@ -113,8 +117,8 @@ cd pan && go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o b
 ```bash
 .venv/bin/python tools/build_linux.py
 # 可选：指定产物标签
-.venv/bin/python tools/build_linux.py --label 2.9.0-plugin.2
-.venv/bin/python tools/build_deb.py --label 2.9.0-plugin.2
+.venv/bin/python tools/build_linux.py --label 2.9.7-plugin.1
+.venv/bin/python tools/build_deb.py --label 2.9.7-plugin.1
 ```
 
 输出在 `dist/LinkDownloader-<label>-linux-x86_64.tar.gz` 和 `dist/link-downloader-plugin_<Debian 版本>_<架构>.deb`（Debian 版本会把 `-plugin.` 映射为 `+plugin.` 并加 `-1` 修订号）。归档里有冻结后的 `LinkDownloader` 可执行文件、`LICENSE`、`README-Linux.txt`（启动方式、运行环境、输入法和插件安装说明）以及第三方组件许可证；`.deb` 包含同样的程序和输入法插件，并带桌面启动项、图标和文档。目标机器仍需要系统 `ffmpeg`，以及可选的 Chromium 系浏览器；站点插件包本身不随宿主包发布。

@@ -169,7 +169,7 @@ class CaptureDialog(ui.Dialog):
         self._timer.setInterval(2000)
         self._timer.timeout.connect(self._poll)
         self.closed.connect(self._on_closed)
-        QTimer.singleShot(4000, self._timer.start)       # 浏览器刚启动可能还在交接进程，等一会儿再看它在不在
+        QTimer.singleShot(4000, self, self._timer.start)       # 浏览器刚启动可能还在交接进程，等一会儿再看它在不在
 
     def _poll(self):
         if not self._saving and not self._ended and not _window_open(self.proc):

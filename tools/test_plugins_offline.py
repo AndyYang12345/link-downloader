@@ -393,8 +393,8 @@ class PluginGuiBridgeTest(unittest.TestCase):
         self.assertEqual(self.gui.MainWindow._safe_subfolder('/abs/path'), '')
         self.assertEqual(self.gui.MainWindow._safe_subfolder('C:/win'), '')
         # 隐藏目录（点开头）要保留，供插件的「私密保存」使用
-        self.assertEqual(self.gui.MainWindow._safe_subfolder('.hanime'), '.hanime')
-        self.assertEqual(self.gui.MainWindow._safe_subfolder('.hanime/精选v2'), os.path.join('.hanime', '精选v2'))
+        self.assertEqual(self.gui.MainWindow._safe_subfolder('.private'), '.private')
+        self.assertEqual(self.gui.MainWindow._safe_subfolder('.private/精选v2'), os.path.join('.private', '精选v2'))
         self.assertEqual(self.gui.MainWindow._safe_subfolder('...'), '')
 
         url = 'https://bridge.invalid/v/401'
@@ -609,8 +609,8 @@ def register(ctx):
         self.assertEqual(self.mb.safe_subfolder('a/b'), 'a/b')
         self.assertEqual(self.mb.safe_subfolder('../bad'), '')
         self.assertEqual(self.mb.safe_subfolder('/abs'), '')
-        self.assertEqual(self.mb.safe_subfolder('.hanime'), '.hanime')
-        self.assertEqual(self.mb.safe_subfolder('.hanime/精选'), '.hanime/精选')
+        self.assertEqual(self.mb.safe_subfolder('.private'), '.private')
+        self.assertEqual(self.mb.safe_subfolder('.private/精选'), '.private/精选')
 
 
 if __name__ == '__main__':

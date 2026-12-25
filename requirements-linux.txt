@@ -1,8 +1,9 @@
-# Linux / macOS 依赖（Windows 用 requirements.txt；这里去掉只管打包的 pyinstaller）
+# Linux / macOS 依赖（Windows 用 requirements.txt；这里不安装打包工具和 Windows 专用助手依赖）
 # 版本和 requirements.txt 保持一致，解析内核才不会和自带库对不上。
 yt-dlp[default,curl-cffi]==2026.12.12
 yt-dlp-ejs==0.9.0
 curl_cffi==0.16.3
 PySide6-Essentials==6.12.0
+requests==2.34.2
 segno==1.6.6
 zxing-cpp==3.2.2           # 识别图片里的二维码（网盘分享海报、截图）

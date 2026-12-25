@@ -6,8 +6,10 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"runtime"
@@ -102,13 +104,69 @@ func proxyFor(proxy string) (func(*http.Request) (*url.URL, error), error) {
 
 // NetError 是连不上网站的错误：Error 给用户看，原来的错误在 Err 里。
 type NetError struct {
-	Proxy bool
-	Msg   string
-	Err   error
+	Proxy               bool
+	Msg                 string
+	Err                 error
+	quarkTLSInterrupted bool // 只能根据下载请求的 TLS 跟踪结果设置，不从提示文字推断
 }
 
 func (e *NetError) Error() string { return e.Msg }
 func (e *NetError) Unwrap() error { return e.Err }
+
+// 仅在夸克下载请求本身确实断在 TLS 握手时提示排查分流。响应中断同样可能返回 EOF，
+// 已拿到过连接（包括重定向）、代理本身连接失败或没有握手证据时仍走原来的错误提示。
+func doDownloadRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	host := strings.ToLower(req.URL.Hostname())
+	if req.URL.Scheme != "https" || (host != "drive.quark.cn" && !strings.HasSuffix(host, ".drive.quark.cn")) {
+		return client.Do(req)
+	}
+	// 连接池可能先交付一条已有连接，另一个拨号的回调稍后才到。
+	var gotConn atomic.Bool
+	var interrupted atomic.Pointer[error]
+	trace := &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
+				(runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10054))) { // WSAECONNRESET
+				interrupted.Store(&err)
+			}
+		},
+	}
+	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	failure := interrupted.Load()
+	if err == nil || failure == nil || gotConn.Load() || req.Context().Err() != nil || !errors.Is(err, *failure) {
+		return resp, err
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "proxyconnect" {
+		return resp, err
+	}
+	return resp, &NetError{
+		Msg: "连接夸克下载服务器时，TLS 握手中断。如果使用代理或 TUN，请检查夸克下载域名的分流规则后重试",
+		Err: err, quarkTLSInterrupted: true,
+	}
+}
+
+// DownloadFailureCategory 只返回可写入日志的固定分类。提示、错误链原文和任务字段都可能含有私密信息。
+func DownloadFailureCategory(err error) string {
+	var disk *DiskWriteError
+	var ne *NetError
+	switch {
+	case errors.As(err, &disk):
+		if disk.Full {
+			return "磁盘空间不足"
+		}
+		return "本地写入失败"
+	case !errors.As(err, &ne):
+		return ""
+	case ne.quarkTLSInterrupted:
+		return "夸克 TLS 握手中断"
+	case errors.Is(ne.Err, io.EOF), errors.Is(ne.Err, io.ErrUnexpectedEOF):
+		return "网络连接中断"
+	default:
+		return "网络连接失败"
+	}
+}
 
 // DiskWriteError 把本地写入失败和网络错误、网盘配额用尽分开。
 type DiskWriteError struct {

@@ -107,7 +107,7 @@ jobs:
         working-directory: pan
         run: |
           mkdir -p bin
-          go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o bin/pan-engine ./cmd/pan-engine
+          go build -tags nowebtorrent,purego_utp,nosqlite -trimpath -ldflags "-s -w" -o bin/pan-engine ./cmd/pan-engine
 
       - name: 计算产物标签
         id: meta

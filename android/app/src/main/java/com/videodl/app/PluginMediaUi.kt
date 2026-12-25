@@ -1041,8 +1041,9 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         CardBox {
                             Text("独立下载目录", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
                             Spacer(Modifier.height(4.dp))
+                            val defaultSub = source.pluginId.trim().trimStart('.').ifEmpty { "plugin" }
                             val shownSub = if (privateSave) {
-                                "." + downloadSubfolder.trim().trimStart('.').ifEmpty { "hanime" }
+                                "." + downloadSubfolder.trim().trimStart('.').ifEmpty { defaultSub }
                             } else {
                                 downloadSubfolder.ifBlank { "默认" }
                             }
@@ -1080,7 +1081,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                             ) {
                                 Column(Modifier.weight(1f)) {
                                     Text("私密保存", fontSize = 14.sp, color = P.text)
-                                    Text("开启后存到隐藏目录（默认 .hanime），关闭存到 hanime；收藏夹可单独覆盖", fontSize = 12.sp, color = P.text3)
+                                    Text("开启后存到点号开头的隐藏目录（默认 .$defaultSub），关闭存到常规子目录；收藏夹可单独覆盖", fontSize = 12.sp, color = P.text3)
                                 }
                                 Switch(checked = privateSave, onCheckedChange = { privateSave = it })
                             }

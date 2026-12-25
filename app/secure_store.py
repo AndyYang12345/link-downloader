@@ -2,6 +2,7 @@
 
 B站登录、网站 Cookie 这类能直接当成账号用的东西不落明文：
 - Windows：用系统的 DPAPI 加密，只有当前 Windows 用户能解开（和谷歌云盘令牌、网盘账号同一种做法）。
+- Linux / macOS：使用用户数据目录中的私有密钥，由系统文件权限限制访问。
 - 安卓：android_bridge 启动时用 set_backend() 装上 Kotlin 端的加解密（密钥在 Android Keystore 里，导不出来）。
 文件格式：4 字节标记 + 密文。读出来只放在内存里，不写临时文件。
 """
@@ -62,22 +63,39 @@ def _has_aes():
 
 
 def _local_key():
-    """本机密钥：数据目录下权限 0600 的文件（换个系统用户 / 换台机器都解不开）。"""
+    """仅首次初始化密钥。读取失败或长度异常时不得覆盖已有登录密钥。"""
+    import stat
+    import tempfile
     from .config import DATA
+
     path = os.path.join(DATA, '.secure_key')
-    try:
-        with open(path, 'rb') as f:
-            key = f.read()
-        if len(key) == 32:
-            return key
-    except OSError:
-        pass
-    key = os.urandom(32)
-    os.makedirs(DATA, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'wb') as f:
-        f.write(key)
+    if not os.path.lexists(path):
+        os.makedirs(DATA, mode=0o700, exist_ok=True)
+        # 先写完再发布。多个进程同时首次启动时，只采用最先成功的那份。
+        with tempfile.NamedTemporaryFile(dir=DATA) as tmp:
+            tmp.write(os.urandom(32))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            try:
+                os.link(tmp.name, path)
+            except FileExistsError:
+                pass
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as f:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise OSError('本机登录密钥文件权限异常，请检查 .secure_key')
+        key = f.read(33)
+    if len(key) != 32:
+        raise OSError('本机登录密钥文件损坏，请从备份恢复 .secure_key')
     return key
+
+
+def pan_engine_env():
+    """网盘引擎独立使用派生密钥，不把桌面主密钥交给子进程。"""
+    import hmac
+    key = hmac.digest(_local_key(), b'link-downloader/pan-engine/v1', 'sha256')
+    return {'PAN_ENGINE_KEY': key.hex()}
 
 
 def _aes(data, protect):

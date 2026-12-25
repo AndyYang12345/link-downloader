@@ -1,7 +1,7 @@
 """安卓端桥接层：复用电脑版的解析核心（app/core/ 等，打包时从电脑版源码同步过来）。
 
-手机上没有 ffmpeg：音视频分离的格式（B站、YouTube 高清）由这里分别下载视频流和音频流，
-再交给 Kotlin 端用系统 MediaMuxer 合并成 MP4。
+手机上随包的 FFmpeg 只会换封装（不能转码、不联网）：音视频分离的格式（B站、YouTube 高清）由这里分别下载视频流和音频流，
+再交给 Kotlin 端合并成 MP4（见 Muxer.kt）。
 """
 import json
 import os
@@ -15,6 +15,7 @@ import bridge_download as _part_download
 import bridge_clip as _part_clip
 import bridge_extras as _part_extras
 import bridge_history as _part_history
+import bridge_resume as _part_resume
 import bridge_login as _part_login
 import bridge_js as _part_js
 import bridge_updates as _part_updates
@@ -76,6 +77,7 @@ def init(files_dir, cache_dir, crypto=None):
     from app import core
     from app.history import History
     _core = core
+    core.fragfix.aes_cbc = _part_download._aes_cbc          # 要在第一次用 yt-dlp 之前
     # 导入的登录信息（如 YouTube cookies）放在 App 私有目录，解析核心自动读取（和电脑版的 cookies 文件夹同一机制）
     core.COOKIE_DIR = os.path.join(files_dir, 'cookies')
     os.makedirs(core.COOKIE_DIR, exist_ok=True)
@@ -148,7 +150,7 @@ def _settings():
 
 
 # ---------------------------------------------------------------- 手机能合并哪些格式
-# 分开下载的视频流和音频流由系统 MediaMuxer 合并（没有 ffmpeg）：
+# 分开下载的视频流和音频流由随包的 FFmpeg 合并，它办不成时用系统 MediaMuxer，所以只挑后者也认的：
 #   MP4：H.264 / H.265 + AAC；AV1 + AAC（安卓 14 起）
 #   WebM：VP9 + Opus
 # YouTube 的 2K / 4K 只有 AV1 和 VP9：能不能用、装进哪种文件，由 Kotlin 端 MediaCaps 按这台手机实测
@@ -173,7 +175,8 @@ _page_watch = None                   # 后台打开网页、自动播放，看�
 def set_page_fetcher(f):
     """App 启动时由 Kotlin 传入 PageFetcher：用隐藏的网页组件打开网页，拿源码（抖音实况图）、找视频地址（没有专门解析器的网站）"""
     global _page_watch
-    from app import sniffer
+    from app import douyin_posts, sniffer
+    douyin_posts.phone = f
     _core.page_fetch = lambda url, marks: f.fetch(url, '\n'.join(marks)) or None
     _page_watch = lambda url, note=None: json.loads(f.watch(url, sniffer.AUTOPLAY_JS, 25000, note))
 
@@ -273,10 +276,17 @@ danmaku_prepare = _part_extras.danmaku_prepare
 _download_subs = _part_extras._download_subs
 
 history_add = _part_history.history_add
+gallery_name = _part_history.gallery_name
+history_item = _part_history.history_item
+video_resume_token = _part_resume.video_resume_token
+video_resume = _part_resume.video_resume
 output_identity = _part_history.output_identity
 history_outputs = _part_history.history_outputs
 history_details = _part_history.history_details
+parsed_details = _part_history.parsed_details
 history_list = _part_history.history_list
+history_targets = _part_history.history_targets
+history_delete_selected = _part_history.history_delete_selected
 history_sections = _part_history.history_sections
 section_create = _part_history.section_create
 parse_add = _part_history.parse_add

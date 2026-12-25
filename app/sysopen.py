@@ -30,21 +30,25 @@ def open_path(path, *args):
             raise OSError('找不到 xdg-open / gio，打不开文件')
 
 
-def reveal(path):
-    """在文件管理器里显示文件（尽量选中它）；文件夹就直接打开。"""
+def reveal(path, inside=False):
+    """打开所在目录。inside=True 时直接进入目录，路径失效时退回可达的上层目录。"""
     if not path:
-        return
-    if not os.path.exists(path):
-        # 文件被移走了 / 改名前留在历史里的路径：退到第一个还存在的上级目录
-        parent = path
-        while parent and not os.path.isdir(parent) and os.path.dirname(parent) != parent:
-            parent = os.path.dirname(parent)
-        if parent and os.path.isdir(parent):
-            open_path(parent)
-        return
-    if os.name == 'nt':
-        subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
-    elif sys.platform == 'darwin':
-        _spawn(['open', '-R', str(path)])
-    else:
-        open_path(path if os.path.isdir(path) else os.path.dirname(path))
+        return False
+    try:
+        if os.path.isfile(path) or (not inside and os.path.exists(path)):
+            if os.name == 'nt':
+                subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
+                return True
+            if sys.platform == 'darwin':
+                _spawn(['open', '-R', str(path)])
+                return True
+            path = os.path.dirname(os.path.abspath(path))
+        while not os.path.isdir(path):
+            parent = os.path.dirname(path)
+            if parent == path:
+                return False
+            path = parent
+        open_path(path)
+        return True
+    except OSError:
+        return False

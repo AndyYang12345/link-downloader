@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import asdict, dataclass, field, fields
 
 from . import secure_store, fsutil
@@ -13,7 +14,16 @@ from . import secure_store, fsutil
 _PRIVATE = ('proxy', 'yt_api_key')
 
 
+# 各次写入虽然用独立临时文件，Windows 上并发替换同一目标仍可能互相拒绝。
+_settings_lock = threading.Lock()
+
+
 def _write_settings(data, locked=()):
+    with _settings_lock:
+        _store_settings(data, locked)
+
+
+def _store_settings(data, locked):
     for key in _PRIVATE:
         value = data.get(key)
         slot = 'encrypted_' + key
@@ -87,18 +97,20 @@ def data_root():
     便携使用和测试都靠它换一份数据。"""
     if os.name == 'nt':
         return os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'VideoDownloader')
-    xdg = os.environ.get('XDG_DATA_HOME')
-    if xdg:
-        return os.path.join(xdg, 'VideoDownloader')
     appdata = os.environ.get('APPDATA')      # 便携 / 测试：显式指定时优先，和 Windows 下行为一致
     if appdata:
         return os.path.join(appdata, 'VideoDownloader')
+    xdg = os.environ.get('XDG_DATA_HOME')
+    if xdg:
+        return os.path.join(xdg, 'VideoDownloader')
     return os.path.join(os.path.expanduser('~/.local/share'), 'VideoDownloader')
 
 
 ROOT = app_root()
 DATA = data_root()
 CONFIG_PATH = os.path.join(DATA, 'config.json')
+
+
 def _xdg_download_dir():
     """Linux 下系统设置的下载目录：~/.config/user-dirs.dirs 里的 XDG_DOWNLOAD_DIR，读不到再问 xdg-user-dir。"""
     home = os.path.expanduser('~')
@@ -308,6 +320,7 @@ class Settings:
     cloud_keep_local: bool = True   # 上传完保留本地文件（关掉则移到回收站）
     check_app_update: bool = True   # 启动时检查软件新版本（GitHub 发布页）
     skip_app_version: str = ''      # 用户选了「跳过这个版本」的版本号
+    ai_login: bool = False          # AI 助手解析时用软件里登录的网站（link_agent/desktop.py 直接读设置文件里的这一项）
     save_subs: bool = True        # 字幕（B站 CC / YouTube 等）
     sub_langs: str = 'zh_orig'
     embed_subs: bool = False      # 把字幕放进视频文件里（播放器的字幕菜单里开关），不另存 .srt
@@ -399,32 +412,47 @@ class Settings:
                 self._locked.discard(key)
 
 
-EXE_SUFFIX = '.exe' if os.name == 'nt' else ''
-FFMPEG_NAME = 'ffmpeg' + EXE_SUFFIX
-FFPROBE_NAME = 'ffprobe' + EXE_SUFFIX
+def exe_name(name):
+    """可执行文件名：Windows 带 .exe，其他系统不带。"""
+    return name + ('.exe' if os.name == 'nt' else '')
+
+
+def ffprobe_for(ffmpeg):
+    """跟 ffmpeg 同一目录的 ffprobe（自带的 ffmpeg 文件夹 / 系统的 /usr/bin 都适用）。"""
+    p = os.path.join(os.path.dirname(ffmpeg), exe_name('ffprobe'))
+    if os.name == 'nt' or os.path.isfile(p):
+        return p
+    return shutil.which('ffprobe') or p
+
+
+def bundled_ffmpeg_dir():
+    """安装版用该版本自己的工具。根目录里的旧版可能在后台被清理，不能拿来代替。"""
+    base = os.path.normpath(getattr(sys, '_MEIPASS', ROOT))
+    if os.path.basename(base) == '_internal':  # 免安装版
+        base = ROOT
+    return os.path.join(base, 'ffmpeg')
+
+
+def _requires_bundled_ffmpeg():
+    # 安装版必须使用当前版本目录。Linux 便携包使用系统的 FFmpeg。
+    base = getattr(sys, '_MEIPASS', None)
+    return bool(base and (os.name == 'nt' or os.path.basename(os.path.normpath(base)).startswith('_internal-')))
 
 
 def ffmpeg_dir():
-    """带 ffmpeg 的目录：优先程序目录下的 ffmpeg（打包版自带），没有就用系统 PATH 里的。
-    Linux / macOS 上用发行版装的 ffmpeg 即可，不用自带一份。找不到返回 None。"""
-    for d in (os.path.join(ROOT, 'ffmpeg'), os.path.join(getattr(sys, '_MEIPASS', ROOT), 'ffmpeg')):
-        if os.path.isfile(os.path.join(d, FFMPEG_NAME)):
-            return d
-    found = shutil.which('ffmpeg')
-    return os.path.dirname(found) if found else None
+    d = bundled_ffmpeg_dir()
+    if os.path.isfile(os.path.join(d, exe_name('ffmpeg'))):
+        return d
+    if os.name != 'nt' and not _requires_bundled_ffmpeg() and (found := shutil.which('ffmpeg')):
+        return os.path.dirname(os.path.abspath(found))
+    return None
 
 
-def ffmpeg_path():
-    """ffmpeg 可执行文件的完整路径，找不到返回 None。"""
-    d = ffmpeg_dir()
-    return os.path.join(d, FFMPEG_NAME) if d else None
-
-
-def ffprobe_path():
-    """ffprobe 可执行文件的完整路径，找不到返回 None。"""
-    d = ffmpeg_dir()
-    if d:
-        p = os.path.join(d, FFPROBE_NAME)
-        if os.path.isfile(p):
-            return p
-    return shutil.which('ffprobe')
+def ffmpeg_executable(name='ffmpeg'):
+    """Windows 安装包只用自己的组件。Linux 源码版和便携包都支持系统工具。"""
+    d = bundled_ffmpeg_dir()
+    if _requires_bundled_ffmpeg() or os.path.isfile(os.path.join(d, exe_name('ffmpeg'))):
+        return os.path.join(d, exe_name(name))
+    if os.name != 'nt' and (found := shutil.which(name)):
+        return os.path.abspath(found)
+    return exe_name(name)

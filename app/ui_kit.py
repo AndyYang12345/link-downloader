@@ -1,6 +1,5 @@
 """各页面共用的小控件、图标和文件位置。"""
 import os
-import subprocess
 import sys
 import weakref
 import shiboken6
@@ -14,8 +13,8 @@ from .theme import c
 COLUMN = 860        # 中间内容列的最大宽度
 
 
-def reveal_in_explorer(path):
-    sysopen.reveal(path)
+def reveal_in_explorer(path, inside=False):
+    return sysopen.reveal(path, inside=inside)
 
 
 def app_icon_path():

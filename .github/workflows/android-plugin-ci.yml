@@ -64,7 +64,7 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           python -m compileall -q app android/app/src/main/python
-          PYTHONPATH=tools python -m unittest -v test_consistency.AndroidSyncListTest
+          PYTHONPATH=tools python -m unittest -v test_consistency.AndroidSyncListTest test_consistency.BridgeTest test_consistency.AndroidLayoutTest.test_turning_the_phone
 
       - name: 使用 Gradle 构建 Release APK
         working-directory: android
@@ -74,7 +74,7 @@ jobs:
           echo "CHAQUOPY_BUILD_PYTHON=$CHAQUOPY_BUILD_PYTHON"
           chmod +x gradlew
           set +e
-          ./gradlew :app:assembleRelease --no-daemon > /tmp/gradle.log 2>&1
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon > /tmp/gradle.log 2>&1
           rc=$?
           set -e
           if [ "$rc" -ne 0 ]; then

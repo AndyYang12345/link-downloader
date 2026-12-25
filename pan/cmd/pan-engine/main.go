@@ -6,7 +6,7 @@
 //
 //	标准输入：请求 {"id":1,"method":"openShare","params":{...}}（id 为 0 表示不需要回复）
 //	标准输出：回复 {"id":1,"result":...} 或 {"id":1,"error":"...","code":"..."}；
-//	          事件 {"event":"ready"|"tasks"|"progress"|"addProgress"|"listProgress"|"tgScanProgress"|"captcha"|"fatal","data":...}
+//	          事件 {"event":"ready"|"tasks"|"progress"|"addProgress"|"listProgress"|"tgScanProgress"|"tgAuthLost"|"captcha"|"fatal","data":...}
 //	标准错误：日志
 //
 // 标准输入关闭（界面退出或崩溃）时保存进度后退出；也可以发 shutdown 请求。
@@ -27,12 +27,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	"pandl/internal/config"
 	"pandl/internal/core"
 	"pandl/internal/engine"
 	"pandl/internal/problem"
 	"pandl/internal/provider/telegram"
+	"pandl/internal/provider/xunlei"
 	"pandl/internal/queue"
 	"pandl/internal/share"
 )
@@ -88,7 +90,7 @@ func main() {
 	c.Start()
 	s := &server{core: c, out: out, inflight: map[int64]context.CancelFunc{}}
 	s.base, s.stop = context.WithCancel(context.Background())
-	out.send(event{Event: "ready", Data: map[string]any{"version": version, "settings": c.Queue.Settings(), "loginWarning": c.LoginWarning}})
+	out.send(event{Event: "ready", Data: map[string]any{"version": version, "settings": c.Queue.Settings(), "loginWarning": c.LoginWarning, "cleanup": c.Queue.CleanupCounts()}})
 
 	in := bufio.NewReaderSize(os.Stdin, 1<<20)
 	for {
@@ -153,10 +155,12 @@ type request struct {
 	ID     int64           `json:"id"`
 	Method string          `json:"method"`
 	Params json.RawMessage `json:"params"`
+	SendBy int64           `json:"sendBy,omitempty"` // 同机客户端发送截止时间（Unix 毫秒），0 兼容原协议
 }
 
 // params 是所有方法参数的并集（各方法只用到其中几个）。
 type params struct {
+	WebResult  xunlei.Result    `json:"webResult"`
 	Text       string           `json:"text"`
 	Link       share.Link       `json:"link"`
 	Pwd        string           `json:"pwd"`
@@ -165,6 +169,7 @@ type params struct {
 	Entries    []share.Entry    `json:"entries"`
 	SaveDir    string           `json:"saveDir"`
 	Provider   string           `json:"provider"`
+	LoginID    string           `json:"loginId"`
 	QRID       string           `json:"qrId"`
 	Token      string           `json:"token"`
 	ID         string           `json:"id"`
@@ -176,6 +181,8 @@ type params struct {
 	Request    int64            `json:"request"`
 	Sizes      []int64          `json:"sizes"`
 	Folders    int              `json:"folders"`
+	// 下载重复时，仅明确同意再下一份才回传之前的批次编号。
+	RepeatBatch string `json:"repeatBatch"`
 	// Telegram
 	URL      string `json:"url"`
 	Kind     string `json:"kind"`
@@ -200,8 +207,19 @@ type server struct {
 }
 
 func (s *server) handle(req request) {
+	// 读取下一行前就要能找到这条请求。否则同一批到达的 cancel 会先于后台登记。
+	if req.SendBy > 0 && time.Now().UnixMilli() >= req.SendBy {
+		s.reply(req.ID, nil, errors.New("网盘指令已过期，请核对任务状态后重试"))
+		return
+	}
+	ctx, cancel := context.WithCancel(s.base)
+	if req.ID != 0 {
+		s.mu.Lock()
+		s.inflight[req.ID] = cancel
+		s.mu.Unlock()
+	}
 	if methods[req.Method].inline {
-		s.run(req)
+		s.run(ctx, cancel, req)
 		return
 	}
 	var previous, done chan struct{}
@@ -218,22 +236,22 @@ func (s *server) handle(req request) {
 		if previous != nil {
 			<-previous
 		}
-		s.run(req)
+		s.run(ctx, cancel, req)
 	}()
 }
 
-func (s *server) run(req request) {
-	ctx, cancel := context.WithCancel(s.base)
+func (s *server) run(ctx context.Context, cancel context.CancelFunc, req request) {
 	defer cancel()
 	if req.ID != 0 {
-		s.mu.Lock()
-		s.inflight[req.ID] = cancel
-		s.mu.Unlock()
 		defer func() {
 			s.mu.Lock()
 			delete(s.inflight, req.ID)
 			s.mu.Unlock()
 		}()
+	}
+	if err := ctx.Err(); err != nil {
+		s.reply(req.ID, nil, err)
+		return
 	}
 	var p params
 	if len(req.Params) > 0 {
@@ -244,6 +262,9 @@ func (s *server) run(req request) {
 	}
 	var res any
 	err := engine.Guard("引擎请求", func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var err error
 		res, err = s.dispatch(ctx, req.Method, p)
 		return err
@@ -309,7 +330,7 @@ var methods = map[string]method{
 		return s.core.ListShareTree(ctx, p.SessionID, p.IDs)
 	}},
 	"addShareTasks": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
-		return s.core.AddShareTasks(ctx, p.SessionID, p.Entries, p.SaveDir)
+		return s.core.SubmitShareTasks(ctx, p.SessionID, p.Entries, p.SaveDir, p.RepeatBatch)
 	}},
 	"closeShare": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
 		s.core.CloseShare(p.SessionID)
@@ -338,8 +359,12 @@ var methods = map[string]method{
 	"refreshAccount": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) { // 问网盘登录还有没有效（expired）；10 分钟内问过的不再问，force 除外
 		return s.core.RefreshAccount(ctx, p.Provider, p.Force)
 	}},
-	"logout": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
-		return nil, s.core.Logout(p.Provider)
+	"xunleiWebReply": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		s.core.Xunlei.Reply(p.ID, p.WebResult)
+		return nil, nil
+	}},
+	"logout": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return nil, s.core.Logout(ctx, p.Provider)
 	}},
 
 	// 下载队列
@@ -353,13 +378,19 @@ var methods = map[string]method{
 		return nil, s.core.Queue.Resume(p.ID)
 	}},
 	"pauseMany": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		if p.Provider != "" {
+			return nil, s.core.AfterLogin(p.Provider, p.LoginID, p.IDs, true)
+		}
 		return nil, each(p.IDs, s.core.Queue.Pause)
 	}},
 	"resumeMany": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		if p.Provider != "" {
+			return nil, s.core.AfterLogin(p.Provider, p.LoginID, p.IDs, false)
+		}
 		return nil, each(p.IDs, s.core.Queue.Resume)
 	}},
 	"removeMany": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
-		return nil, s.core.Queue.RemoveMany(ctx, p.IDs, p.DeleteFile)
+		return s.core.Queue.RemoveManyWithReport(ctx, p.IDs, p.DeleteFile)
 	}},
 	"pauseAll": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
 		s.core.Queue.PauseAll()
@@ -451,9 +482,18 @@ var methods = map[string]method{
 
 	// 频道
 	"tgDialogs": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		if p.Kind == "private" {
+			return s.core.Telegram.PrivateDialogs(ctx)
+		}
 		return s.core.Telegram.Dialogs(ctx)
 	}},
 	"tgOpen": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		if p.Token != "" {
+			if p.URL != "" {
+				return nil, errors.New("请单独选择 Telegram 私聊")
+			}
+			return s.core.Telegram.OpenPrivate(ctx, p.Token)
+		}
 		l, ok := telegram.ParseLink(p.URL)
 		if !ok {
 			return nil, errors.New("不是 Telegram 频道 / 消息链接")
@@ -467,7 +507,7 @@ var methods = map[string]method{
 		return s.core.Telegram.Thumbs(ctx, p.SessionID, p.IDs)
 	}},
 	"tgDownload": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
-		return s.core.AddTelegramTasks(p.SessionID, p.IDs, p.SaveDir)
+		return s.core.SubmitTelegramTasks(ctx, p.SessionID, p.IDs, p.SaveDir, p.RepeatBatch)
 	}},
 	"tgClose": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
 		s.core.Telegram.CloseSession(p.SessionID)
@@ -664,6 +704,19 @@ func (b *bridge) ScanProgress(p telegram.ScanProgress) {
 	b.scanProg[p.SessionID+"\x00"+p.Kind] = p
 	b.mu.Unlock()
 	b.signal()
+}
+
+// 登录已失效，立即让两端清理私聊，不附带账号或对话信息。
+func (b *bridge) AuthLost() {
+	b.out.send(event{Event: "tgAuthLost"})
+}
+
+func (b *bridge) XunleiWeb(q xunlei.Request) {
+	b.out.send(event{Event: "xunleiWeb", Data: q})
+}
+
+func (b *bridge) CleanupWarning(w queue.CleanupWarning) {
+	b.out.send(event{Event: "cleanupWarning", Data: w})
 }
 
 func (b *bridge) CaptchaAsked() {
