@@ -6,17 +6,35 @@
 
 > **分支说明（本分支：`linux-port`）**：`linux-port` 始终作为原版 link-downloader 的 Linux 实现维护：保留原版功能和界面，只加入 Linux 平台适配，不包含插件宿主、插件页面或插件 API。插件版功能（设置里的「插件」、插件页面和插件扩展 API）在本仓库的 `main` 分支；原作者的上游主线保存在 `upstream-main` 支线。两条版本线分开维护，插件改动不会合并进 `linux-port`。
 
-**[下载最新版](https://github.com/MoyerZhang-Claude/link-downloader/releases/latest)** · [新手帮助](使用文档/新手帮助.md) · [功能说明](使用文档/功能说明.md) · QQ 交流群 **1139904997**
+**[下载最新版](https://github.com/MoyerZhang-Claude/link-downloader/releases/latest)** · [选安装包](#下载) · [三步上手](#三步上手) · [English](使用文档/English.md) · QQ 交流群 **1139904997**
+
+| 想做什么 | 从这里开始 |
+| --- | --- |
+| 学会使用 | [新手帮助](使用文档/新手帮助.md) · [功能说明](使用文档/功能说明.md) · [网盘分享](使用文档/功能说明.md#网盘分享) · [识别二维码](使用文档/功能说明.md#二维码) · [AI 助手](使用文档/AI助手.md) |
+| 排查问题 | [解析失败](使用文档/新手帮助.md#解析失败怎么办) · [文件存在哪](使用文档/功能说明.md#文件存在哪) · [常见问题](使用文档/新手帮助.md#常见问题) · [反馈](#反馈和交流) |
+| 参与开发 | [本地启动](使用文档/开发说明.md#本地启动) · [目录结构](使用文档/开发说明.md#目录结构) · [自检和测试](使用文档/开发说明.md#自检和测试) · [Developer guide](使用文档/Development.md) |
+
+## 社区移植
+
+感谢社区开发者为其他平台做的适配！本项目官方仍只维护 Windows 和 Android。
+
+- macOS / iOS：[KlaraGraff](https://github.com/KlaraGraff/link-downloader)
+- macOS：[Mizar-Silexeth](https://github.com/Mizar-Silexeth/link-downloader-macos-overlay) · [MichaleMing](https://github.com/MichaleMing/link-downloader-macos)
+- iOS：[StarrySkyehk](https://github.com/StarrySkyehk/link-downloader-iOS) · [yiwusanba](https://github.com/yiwusanba/Link-downloader-iOS)
+- Linux：[wentlwr](https://github.com/wentlwr/link-downloader-linux)（源码移植版）
+
+以上版本由各自开发者独立维护，未经过本项目实机验证。安装说明和问题反馈请以对应仓库为准。
 
 ![电脑版界面](界面设计/电脑版界面预览.png)
 
-电脑版：首页、一次解析很多条链接、清晰度列表、深色和纯黑模式、网站登录、解析内核更新
+电脑版可以一次解析多条链接，逐个选画质，也可以全部下载。
 
-![安卓版界面](界面设计/安卓版界面预览.png)
+<p>
+  <img src="界面设计/安卓版界面预览.png" width="44%" alt="安卓版侧栏，下载、历史记录和视频分区">
+  <img src="界面设计/安卓版网盘分区.png" width="44%" alt="安卓版侧栏下方的网盘、Telegram 和 BT 种子分区">
+</p>
 
-安卓版：一次解析很多条链接、清晰度列表、深色模式、设置
-
-（截图是前几个版本的，现在多了 Telegram、PikPak 等分区。）
+安卓版打开左侧菜单可以查看下载和历史记录。往下滑能找到各个网盘、Telegram 和 BT 种子。
 
 ## Linux 版说明与依赖
 
@@ -25,8 +43,8 @@
 依赖声明：
 
 - **系统**：Linux（macOS 未测试）；`python3` 3.10+、`ffmpeg`。Ubuntu / Debian 可以运行 `sudo apt install ffmpeg`。
-- **Python 包**（版本锁定在 [requirements-linux.txt](requirements-linux.txt)）：`yt-dlp[default,curl-cffi]==2026.12.12`、`yt-dlp-ejs==0.9.0`、`curl_cffi==0.16.3`、`PySide6-Essentials==6.12.0`、`segno==1.6.6`、`zxing-cpp==3.2.2`。
-- **可选组件**：Node.js 或 Deno 用于 YouTube 等站点的 JS 验证（软件也可自行下载 Deno 组件）；Chromium 系浏览器（Edge / Chrome / Chromium / Brave / Vivaldi）用于网站登录和网页嗅探；Go 1.27+ 只在自行编译 `pan/bin/pan-engine`（网盘、Telegram、磁力功能）时需要。
+- **Python 包**（版本锁定在 [requirements-linux.txt](requirements-linux.txt)）：`yt-dlp[default,curl-cffi]==2026.12.12`、`yt-dlp-ejs==0.9.0`、`curl_cffi==0.16.3`、`PySide6-Essentials==6.12.0`、`requests==2.34.2`、`segno==1.6.6`、`zxing-cpp==3.2.2`。
+- **可选组件**：Node.js 或 Deno 用于 YouTube 等站点的 JS 验证（Linux 使用系统安装的组件）；Chromium 系浏览器（Edge / Chrome / Chromium / Brave / Vivaldi）用于网站登录和网页嗅探；Go 1.27+ 只在自行编译 `pan/bin/pan-engine`（网盘、Telegram、磁力功能）时需要。
 - 本分支不包含插件功能，也不包含插件宿主依赖；插件版在 `main` 分支，插件包依赖由插件自行携带。
 
 ## 下载
@@ -39,7 +57,7 @@
 | --- | --- | --- |
 | Windows 10 / 11 电脑（推荐） | `LinkDownloader-x.x.x-windows-setup.exe` | 双击安装，不需要管理员权限。装好后从桌面或开始菜单打开「链接解析下载器」 |
 | Windows 电脑，不想安装 | `LinkDownloader-x.x.x-windows.zip` | **解压整个文件夹**，双击里面的 `LinkDownloader.exe` |
-| 安卓手机（安卓 10 或更新，近几年的都行；纯血鸿蒙装不了） | `LinkDownloader-x.x.x-android.apk` | 下好以后点开安装。第一次会提示不允许安装未知应用：点「设置」，打开允许，再返回接着装 |
+| 安卓手机（安卓 10 或更新的 64 位手机，近几年的都行；纯血鸿蒙装不了） | `LinkDownloader-x.x.x-android.apk` | 下好以后点开安装。第一次会提示不允许安装未知应用：点「设置」，打开允许，再返回接着装 |
 
 - **升级**：有新版本时软件里会提示，点一下就能下载安装。安装包直接装在旧版上面就行；免安装版解压成一个新的文件夹来用。设置、登录、历史记录都还在。
 - **GitHub 下载慢、下不动**：发布页的更新说明开头有镜像下载地址，软件的更新窗口里也有「用镜像下载」。
@@ -51,23 +69,28 @@
 2. **粘贴**：电脑版粘贴到首页的输入框，按 Enter；手机版点输入框右下角的圆按钮（剪贴板图标）。手机上也可以不复制，点「分享」，直接选「链接解析下载器」（有的手机上写的是「解析下载」）。
 3. **下载**：几秒后出来一张卡片（这一步叫「解析」）。视频选好清晰度，网盘和种子勾选要的文件，点「下载」。下好的文件在「下载」文件夹里的「链接解析下载器」，手机上的图片在相册里。
 
-一次可以粘贴很多条，视频、网盘混在一起也行。没下完就关掉软件的，下次打开可以接着下（手机上的视频不行，要重新下）。
+一次可以粘贴很多条，视频、网盘混在一起也行。没下完就关掉软件的，下次打开可以接着下：视频到「下载」页点「全部继续」，网盘、种子会自动继续。
 
 ## 支持哪些网站和网盘
 
 | 类型 | 支持 | 要登录吗 |
 | --- | --- | --- |
 | 视频 | 抖音、快手、微信视频号、B站、YouTube、X（推特）、TikTok、小红书、Instagram、微博等上千个网站 | 大多不用。B站 4K 等画质要登录大会员账号；视频号要登录一次腾讯元宝，借它的网页来解析（[怎么做](使用文档/新手帮助.md#微信视频号)） |
-| 图文帖 | 抖音图文、小红书笔记、X 多图推文、Instagram 图片帖 | 大多不用 |
-| 网盘分享 | 百度网盘、夸克网盘、123云盘、Mega、PikPak | 百度、夸克、123 要扫码登录；Mega 不用；PikPak 的图片、音频、两分钟以内的视频不用，别的要 |
+| 图文帖 | 抖音图文、小红书笔记、X 多图推文、Instagram 图片帖、B站 动态和专栏里的图片 | 大多不用 |
+| 音乐 | 汽水音乐的单曲。要会员才能听的歌，只有一段试听 | 不用 |
+| 网盘分享 | 百度网盘、夸克网盘、123云盘、UC网盘、迅雷云盘、Mega、PikPak | 百度、夸克、123 扫码登录。UC 可扫码或在官网登录，迅雷在官网登录。Mega 不用登录。PikPak 的图片、音频、两分钟以内的视频可直接下载 |
 | 磁力链接、种子 | `magnet:` 开头的链接、`.torrent` 文件 | 不用 |
-| Telegram | 公开频道、你加入的私有频道和群组、机器人发给你的、收藏夹 | 要 |
+| Telegram | 频道、群组、私聊、机器人和收藏夹里的图片、动图、音视频及文件 | 要。一对一私聊从「+ → 我的 Telegram 对话 → 私聊」打开 |
 | 其它网站 | 把播放视频的那一页的网址粘贴进来，软件自己从网页里找视频 | 大多不用，有的网站要 |
+
+[2.9.7 更新说明](发布说明/2.9.7.md) · [网盘登录与临时转存](使用文档/功能说明.md#网盘分享) · [Telegram 私聊与附件](使用文档/功能说明.md#telegram) · [历史记录多选](使用文档/功能说明.md#历史记录分区搜索) · [默认清晰度](使用文档/功能说明.md#清晰度和编码)
 
 - YouTube、X、TikTok、Instagram、Telegram、Mega、PikPak 在国内要开代理（VPN）才能用。
 - **下不了的**：加了版权保护（DRM）的内容，比如 Netflix、爱奇艺、腾讯视频、优酷的会员片；还有你的账号本来就看不了的内容。
 
-除了下载整个视频，还能只下其中一段、只要音频、一次下整个合集，顺便存下字幕和封面；B站的弹幕、B站和 YouTube 的评论区也能存，电脑版还能录直播。每个功能怎么用，见 [功能说明](使用文档/功能说明.md)。
+除了下载整个视频，还能只下其中一段、只要音频、一次下整个合集、从抖音作者主页里挑着下，顺便存下字幕和封面；B站的弹幕，B站、YouTube、抖音的评论区也能存，电脑版还能录直播。每个功能怎么用，见 [功能说明](使用文档/功能说明.md)。
+
+电脑版可以接到 Codex、Claude Code 里，把链接发给 AI，点一下弹出来的选项就能下载，见 [AI 助手](使用文档/AI助手.md)。
 
 ## 常见问题
 
@@ -88,7 +111,7 @@
 - QQ 交流群：**1139904997**
 - GitHub：[提交问题（Issue）](https://github.com/MoyerZhang-Claude/link-downloader/issues)
 
-请带上软件版本（设置 → 关于）、出问题的链接和卡片上的红字。电脑版最好再带上日志：左下角头像 →「查看日志」→「复制全部」，里面的登录信息已经打码。
+请写明设备、系统和软件版本（设置 → 关于），说明操作步骤、预期结果和卡片上的报错。有能公开复现的链接也请附上。电脑版从左下角头像 →「查看日志」取出相关几行即可。发出前请遮住账号、私密链接、二维码、提取码和 Cookie。
 
 ## 支持的平台
 
@@ -106,4 +129,11 @@
 
 ## 许可证
 
-本项目以 [GNU 通用公共许可证 第 3 版（GPL-3.0）](LICENSE) 开源；原项目版权归 MoyerZhang-Claude，本 fork 的修改同样以 GPL-3.0 发布。分发修改版本时请遵守 GPL-3.0 的署名和提供源代码要求。
+本项目以 [GNU 通用公共许可证 第 3 版（GPL-3.0）](LICENSE) 开源，Copyright (C) 2026 MoyerZhang-Claude。本 fork 的修改同样以 GPL-3.0 发布。
+
+- 可以自由使用、修改、再分发，也可以收费分发；
+- **分发修改过的版本（包括换个名字、加个界面重新发布）时，必须同样以 GPL-3.0 公开完整源代码**，并保留原作者署名和本许可证；
+- 本软件不附带任何担保。
+
+用到的第三方组件各自遵循自己的许可证：yt-dlp（Unlicense）、PySide6 / Qt（LGPL-3.0）、anacrolix/torrent（MPL-2.0）、
+FFmpeg（电脑版随包的是 GPL-3.0，安卓版随包的是 LGPL-2.1）、Chaquopy（MIT）等。

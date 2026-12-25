@@ -13,6 +13,52 @@ from unittest.mock import patch
 import build_release as pack
 
 
+class CheckLogsTest(unittest.TestCase):
+    def test_keep_unfinished_and_unknown(self):
+        import release_check as check
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / '1217-010001-200'
+            mine = root / '1217-010002-201'
+            old = root / '1217-010000-199'
+            foreign = root / 'notes'
+            other = root / '1217-010003-202'
+            swapped = root / '1217-010004-203'
+            for p in (old, live, foreign, mine, other, swapped):
+                p.mkdir()
+                (p / 'one.log').write_bytes(b'log')
+            (other / 'user.log').write_bytes(b'keep')
+            for p in (old, foreign, other, swapped):
+                logs = {'one.log': check.log_identity(p / 'one.log')}
+                (p / '.finished').write_text(json.dumps(logs), encoding='utf8')
+            (swapped / 'one.log').write_bytes(b'new')
+            with patch.object(check, 'LOGS', str(mine)):
+                check.tidy(keep=1)
+            self.assertFalse(old.exists())
+            self.assertEqual((swapped / 'one.log').read_bytes(), b'new')
+            self.assertEqual((other / 'user.log').read_bytes(), b'keep')
+            for p in (live, foreign, mine, other):
+                self.assertEqual((p / 'one.log').read_bytes(), b'log')
+
+    def test_already_gone(self):
+        import release_check as check
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(check, 'LOGS', str(root / 'live')), patch.object(
+                    check.os, 'listdir', return_value=['1217-010002-201']):
+                check.tidy()
+
+
+class AndroidNoticeTest(unittest.TestCase):
+    def test_jsr305_concurrent_credit(self):
+        data = pack.notices.check_sources()
+        if 'com.google.code.findbugs:jsr305:3.0.2' in data['android']['runtime']:
+            text = (pack.notices.ROOT / 'notices/android.txt').read_text(encoding='utf-8')
+            for item in ('GuardedBy', 'Immutable', 'NotThreadSafe', 'ThreadSafe',
+                         'Copyright (c) 2005 Brian Goetz', 'creativecommons.org/licenses/by/2.5'):
+                self.assertTrue(item in text, item)
+
+
 class BuildReleaseTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -88,19 +134,43 @@ class BuildReleaseTest(unittest.TestCase):
         self.assertEqual(len(list((self.root / 'dist').iterdir())), 2)
 
     def test_compiler_failure_stops_before_zip_and_apk(self):
+        missing = None
+
         def simulate(args, **kwargs):
             if 'PyInstaller' in args:
                 folder = args[args.index('--distpath') + 1] / pack.FOLDER_NAME
                 (folder / '_internal').mkdir(parents=True)
-                (folder / '_internal/pan-engine.exe').write_bytes(b'engine')
-                (folder / pack.EXE_NAME).write_bytes(b'exe')
+                for path in (folder / '_internal/pan-engine.exe', folder / pack.EXE_NAME, folder / pack.MCP_NAME,
+                             folder.parent / 'installed-entry.exe', folder.parent / 'installed-mcp.exe'):
+                    if path.name != missing:
+                        path.write_bytes(b'exe')
             if args[0] == self.root / 'iscc.exe':
                 raise subprocess.CalledProcessError(1, args)
-        with patch.object(pack.subprocess, 'run', side_effect=simulate) as run, patch('builtins.print'), \
-                patch.object(pack, 'make_zip') as make_zip:
-            self.assertEqual(pack.main(), 1)
-            self.assertEqual(run.call_count, 3)
-            make_zip.assert_not_called()
+        # 少了哪个程序都不能走到编译安装包那一步（第 3 条命令）
+        for missing in (None, pack.EXE_NAME, pack.MCP_NAME, 'installed-entry.exe', 'installed-mcp.exe'):
+            with self.subTest(missing=missing), patch.object(pack.subprocess, 'run', side_effect=simulate) as run, \
+                    patch('builtins.print'), patch.object(pack, 'make_zip') as make_zip:
+                self.assertEqual(pack.main(), 1)
+                self.assertEqual(run.call_count, 2 if missing else 3)
+                make_zip.assert_not_called()
+                if not missing:
+                    self.assertRegex(' '.join(map(str, run.call_args.args[0])), r'/DInstalledExe=\S+entry\.exe /DInstalledMcp=\S+mcp\.exe')
+
+    def test_installed_files_redirection_and_digest(self):
+        folder = self.root / 'staged'
+        for group in ('_internal', 'ffmpeg'):
+            (folder / group).mkdir(parents=True)
+            (folder / group / (group + '.exe')).write_bytes(b'file')
+        entry, mcp = self.root / 'entry', self.root / 'mcp'
+        entry.write_bytes(b'test')
+        mcp.write_bytes(b'')
+        with self.assertRaises(ValueError):         # 空文件不算
+            pack.installation_manifest(folder, entry, mcp, self.root / 'files.sha256')
+        mcp.write_bytes(b'mcp')
+        path = pack.installation_manifest(folder, entry, mcp, self.root / 'files.sha256')
+        files = dict(line.split(' ', 1)[::-1] for line in path.read_text(encoding='utf-8-sig').splitlines())
+        self.assertEqual(set(files), {'entry.new', 'mcp.new', '_internal.exe', r'ffmpeg\ffmpeg.exe'})
+        self.assertEqual(files['entry.new'], '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08')
 
     def test_manual_zip_cannot_overwrite_old_files(self):
         import make_portable_zip as mpz
@@ -152,9 +222,18 @@ class BuildReleaseTest(unittest.TestCase):
         self.assertNotEqual(a, b)
         setup, portable, apk = pack.outputs(a, '1.2.3')
         lock = pack.notices.check_sources()
+        # 只替换这个用例自制的小文件清单，仍用真实校验器检查压缩包。
+        version = lock['android']['pythonVersion']
+        minor = version.rsplit('.', 1)[0]
+        lock['android']['nativeSha256'] = {
+            f'lib/arm64-v8a/libpython{minor}.so': hashlib.sha256(b'\0' + version.encode() + b'\0').hexdigest(),
+        }
+        lock['windows']['nativeSha256'] = {f'ffmpeg/{tool}.exe': hashlib.sha256(b'data').hexdigest()
+                                           for tool in ('ffmpeg', 'ffprobe')}
+        self.enterContext(patch.object(pack.notices, 'check_sources', return_value=lock))
         for name in (setup, portable, apk):
             with self.subTest(name=name), patch.object(pack.notices, 'check_engine') as engine:
-                def fake(stamp, complete=False, with_texts=True):
+                def fake(stamp, complete=False, with_texts=True, skip=None):
                     if name == setup:
                         setup.write_bytes(b'MZ' + pack.setup_stamp(stamp).encode('utf-16le')
                                           + (b'Inno Setup Setup Data' if complete else b''))
@@ -176,17 +255,16 @@ class BuildReleaseTest(unittest.TestCase):
                                 with zipfile.ZipFile(native, 'w'):
                                     pass
                                 z.writestr('assets/chaquopy/requirements-arm64-v8a.imy', native.getvalue())
-                                version = lock['android']['pythonVersion']
-                                minor = version.rsplit('.', 1)[0]
                                 z.writestr('assets/chaquopy/build.json', json.dumps({'python_version': minor}))
                                 z.writestr(f'lib/arm64-v8a/libpython{minor}.so', b'\0' + version.encode() + b'\0')
                                 for item in ['classes.dex', 'AndroidManifest.xml', 'META-INF/CERT.RSA',
                                              'lib/arm64-v8a/libpanengine.so']:
                                     z.writestr(item, b'data')
                             elif complete:
-                                for item in ['LinkDownloader.exe', '_internal/pan-engine.exe',
+                                for item in ['LinkDownloader.exe', 'LinkDownloaderMCP.exe', '_internal/pan-engine.exe',
                                              'ffmpeg/ffmpeg.exe', 'ffmpeg/ffprobe.exe']:
-                                    z.writestr('链接解析下载器/' + item, b'data')
+                                    if item != skip:
+                                        z.writestr('链接解析下载器/' + item, b'data')
                 current = 'a' * 40 + ' 2026-12-15T12:30:00Z aaaaaaaa-12345678'
                 self.assertLessEqual(len(pack.FOLDER_NAME + ' ' + pack.setup_stamp(current)), 60)
                 fake(current)
@@ -195,6 +273,10 @@ class BuildReleaseTest(unittest.TestCase):
                 if name != setup:
                     fake(current, complete=True, with_texts=False)
                     with self.assertRaisesRegex(ValueError, 'notices/common.txt'):
+                        pack.verify(name, current)
+                if name == portable:
+                    fake(current, complete=True, skip='LinkDownloaderMCP.exe')
+                    with self.assertRaisesRegex(ValueError, '不完整'):
                         pack.verify(name, current)
                 fake(current, complete=True)
                 pack.verify(name, current)

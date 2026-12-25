@@ -9,6 +9,7 @@ from unittest.mock import patch
 from testkit import needs
 from app import core, help_guide
 from .sites import core_pan_url
+from . import _TMP
 
 
 class DetailsTest(unittest.TestCase):
@@ -54,6 +55,33 @@ class DetailsTest(unittest.TestCase):
         self.assertEqual([n for n, _, _ in old], ['作者', '平台', '下载的是', '大小', '下载时间', '文件位置', '原链接'])
         self.assertIn('作者：作者\n平台：B站', self.d.as_text('标题', old))
         self.assertEqual([self.d.codec_name(x) for x in ('avc1.64', 'x-vnd', 'none', None, 'dvh1.08')], ['H.264', 'x-vnd', '', '', '杜比视界'])
+
+    def test_texts(self):
+        """能单独复制的几段：标题、简介分开。抖音、快手没有单独的标题，拿文案当的：只留带换行的那份，叫「文案」"""
+        texts = self.d.texts
+        self.assertEqual(texts('标题', ' 第一行\n第二行 '), [('标题', '标题'), ('简介', '第一行\n第二行')])
+        self.assertEqual(texts('第一行 第二行 #话题', '第一行\n第二行\n\n#话题 '), [('文案', '第一行\n第二行\n\n#话题')])
+        self.assertEqual(texts('一样', '一样'), [('文案', '一样')])
+        for none in ('', None, '-', '—'):
+            self.assertEqual(texts('标题', none), [('标题', '标题')])
+        long = '第一行\n' + '字' * 150              # 小红书没写标题的：拿正文的前 100 个字当标题
+        self.assertEqual(texts(' '.join(long.split())[:100], long), [('文案', long)])
+        self.assertEqual(texts('', ''), [])
+
+    def test_parsed(self):
+        """还没下载的（解析卡片上点开）：简介不截短，不说「下载时」"""
+        text = '第一行\n' + '字' * 9999
+        info = {**self.INFO, 'title': ' '.join(text.split()), 'description': text, 'comment_count': 12345, 'vd_gallery': [{}, {}]}
+        rec, meta = self.d.parsed(info, '抖音', 'https://b/BV1?share=1')
+        rows = self.d.rows(rec, meta)
+        self.assertEqual([n for n, _, _ in rows], ['作者', '平台', '发布时间', '时长', '图片', '数据', '原链接', '标签', '文案'])
+        got = {name: value for name, value, _ in rows}
+        self.assertEqual((got['图片'], got['数据'], got['原链接'], got['文案']),
+                         ('2 张', '播放 1.1 亿 · 点赞 9999 · 评论 1.2 万', 'https://b/BV1', text))
+        info['webpage_url'] = ''
+        self.assertEqual(self.d.parsed(info, '抖音', 'https://b/BV1?share=1')[0]['url'], 'https://b/BV1?share=1')
+        info.update(title='就一行', description='就一行')           # 和标题一模一样：标题就在最上面，不再写一遍
+        self.assertNotIn('文案', [n for n, _, _ in self.d.rows(*self.d.parsed(info, '抖音'))])
 
     def test_generic_history_after_downgrade(self):
         from app.history import History, video_key
@@ -315,6 +343,67 @@ class SettingsPanelTest(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_pan_only_recheck(self):
+        import shiboken6
+        from unittest.mock import Mock
+        from PySide6.QtWidgets import QVBoxLayout, QWidget, QPushButton
+        from app import browser, site_login
+        from app.settings_dialog import SettingsPanel
+        host = QWidget()
+        self.addCleanup(shiboken6.delete, host)
+        calls = []
+        eng = types.SimpleNamespace(alive=True, call=lambda m, p, cb: calls.append((m, p, cb)))
+        panel = self._pan_panel(eng, {'quark': None})
+        panel.sites_box = QVBoxLayout(host)
+        panel.site_other, panel.site_other_btn, panel.site_other_desc = Mock(), Mock(), Mock()
+        for name in ('_row', 'refresh_sites', '_recheck_logins'):
+            setattr(panel, name, types.MethodType(getattr(SettingsPanel, name), panel))
+        panel._check_sites = Mock()
+        with patch.object(site_login, 'status', return_value={}), patch.object(site_login, 'listed', return_value=[]), \
+                patch.object(browser, 'available', return_value=False), patch.object(browser, 'find_browser', return_value=('', '')):
+            # 打开设置时网站先画好，网盘账号是随后才回来的。
+            panel.refresh_sites(check=False)
+            self.assertTrue(panel._login_check.isHidden())
+            SettingsPanel.refresh_pan_accounts(panel)
+            calls.pop()[2]([dict(provider='quark', loggedIn=True)], '')
+            self.assertFalse(panel._login_check.isHidden())
+            buttons = [b for b in host.findChildren(QPushButton) if b.text() == '重新检查' and b.isEnabled()]
+            self.assertEqual(len(buttons), 1)
+            buttons[0].click()
+            self.assertEqual([(m, p) for m, p, _ in calls], [('refreshAccount', dict(provider='quark', force=True))])
+            panel._check_sites.assert_not_called()
+            old = calls.pop()[2]
+            # 正在重读账号时，设置页又按旧清单发出一次检查。退出后的结果应当优先。
+            SettingsPanel.refresh_pan_accounts(panel)
+            panel._check_pans()
+            calls[0][2]([dict(provider='quark', loggedIn=False)], '')
+            for callback in (old, calls[1][2]):
+                callback(dict(provider='quark', loggedIn=True, expired=True), '')
+            self.assertFalse(panel.pan_accounts['quark']['loggedIn'])
+            self.assertTrue(panel._login_check.isHidden())
+            self.assertEqual(panel.win.rechecked, [])
+
+    def test_stage_login_gate(self):
+        import shiboken6
+        from unittest.mock import Mock
+        from PySide6.QtWidgets import QWidget, QPushButton, QLabel
+        from app.pan_ui import PanCard
+        for provider in ('baidu', 'quark', 'pikpak'):
+            with self.subTest(provider=provider):
+                host = QWidget()
+                self.addCleanup(shiboken6.delete, host)
+                card = types.SimpleNamespace(provider=provider, stage_row=host, stage_btn=QPushButton(host),
+                                             stage_icon=QLabel(host), stage_label=QLabel(host), dl_btn=QPushButton(host),
+                                             _stage_blocked=False, adding=False, tree=Mock(), result={},
+                                             win=types.SimpleNamespace(settings_panel=None, _update_res_label=Mock()))
+                PanCard._show_stage(card, dict(text='登录已失效', warn=True, login=True))
+                self.assertEqual(card.win._update_res_label.called, provider in ('baidu', 'quark'))
+                self.assertFalse(card.stage_btn.isHidden())
+                self.assertEqual(card.dl_btn.isEnabled(), provider == 'pikpak')
+                PanCard._show_stage(card, dict(text='已重新检查', warn=False, login=False))
+                self.assertTrue(card.stage_btn.isHidden())
+                self.assertTrue(card.dl_btn.isEnabled())
+
     def test_pan_rows_refreshed_twice(self):
         """在设置里登录网盘，登录完会连着刷新两次：每一行还是只有一份按钮（#31：以前变成两份）"""
         import shiboken6
@@ -361,11 +450,13 @@ class SettingsPanelTest(unittest.TestCase):
         from app.settings_dialog import SettingsPanel
         rechecked = []
         panel = types.SimpleNamespace(win=types.SimpleNamespace(pan=eng, rechecked=rechecked, pan_recheck_cards=rechecked.append),
+                                      _login_check=None, _pan_check_seq=0, _pan_list_seq=0,
                                       pan_rows=rows, pan_accounts={}, pan_busy=False,
                                       pages={'network': '网络与登录'}, stack=types.SimpleNamespace(currentWidget=lambda: page))
         panel._pan_login = panel._pan_logout = lambda p: None
         panel._show_pan_account = lambda a, offline=False: SettingsPanel._show_pan_account(panel, a, offline)
         panel._check_pans = lambda force=False: SettingsPanel._check_pans(panel, force)
+        panel._sync_login_check = lambda: SettingsPanel._sync_login_check(panel)
         return panel
 
     def test_pan_login_checked(self):
@@ -422,6 +513,14 @@ class SettingsPanelTest(unittest.TestCase):
         panel._show_pan_account(panel.pan_accounts['pan123'])
         self.assertEqual(rows['pan123'][0].text(), '登录有效：甲')
         self.assertEqual(buttons('pan123'), [('重新扫码', ''), ('退出登录', 'danger')])
+        # 正在浏览的分享也要看到新确认的失效。回复不完整，不能清掉之前的账号或断定失效。
+        asked.clear()
+        SettingsPanel._check_pans(panel, True)
+        next(cb for _, p, cb in asked if p['provider'] == 'baidu')(dict(provider='baidu'), None)
+        self.assertTrue(panel.pan_accounts['baidu']['loggedIn'])
+        self.assertIn('没连上', rows['baidu'][0].text())
+        next(cb for _, p, cb in asked if p['provider'] == 'pikpak')(acc('pikpak', expired=True), None)
+        self.assertEqual(panel.win.rechecked, ['pan123', 'pikpak'])
         # 问的时候退出了登录：结果回来不能又写成「登录有效」
         asked.clear()
         SettingsPanel._check_pans(panel)
@@ -449,6 +548,66 @@ class SettingsPanelTest(unittest.TestCase):
         self.assertEqual(sent, [])
         row.action.click()
         self.assertEqual(sent, [('resume', {'id': 'b'})])
+
+    def test_pan_folder_preview_retry(self):
+        """后页断线，不能让已显示的条目消失，也不能把取消的文件变成整夹下载。"""
+        import shiboken6
+        from app import pan_ui
+        from PySide6.QtCore import Qt
+
+        replies, messages = [], []
+        engine = types.SimpleNamespace(list_progress=types.SimpleNamespace(connect=lambda cb: None),
+                                       call=lambda method, params, cb: replies.append(cb))
+        card = types.SimpleNamespace(engine=engine, session='test', adding=False, _stage_blocked=False,
+                                     win=types.SimpleNamespace(notify=lambda msg, role: messages.append(msg)))
+        tree = card.tree = pan_ui.PanTree(card)
+        self.addCleanup(shiboken6.delete, tree)
+        tree.add_entries(None, [dict(id='dir', name='文件夹', isDir=True), dict(id='other', name='旁边')])
+        folder = tree.topLevelItem(0)
+        entries = [dict(id=str(i), name=f'文件{i}', size=i) for i in range(1, 1001)]
+        preview = dict(sessionId='test', dirId='dir', loaded=100, total=1000, entries=entries[:100])
+        folder.setExpanded(True)
+        tree._on_list_progress(preview)
+        folder.child(1).setCheckState(0, Qt.Unchecked)
+        self.assertTrue(tree.loading_partly_picked())
+        replies.pop()(None, '断线')
+        self.assertEqual((folder.isExpanded(), folder.childCount(), folder.checkState(0)),
+                         (True, 100, Qt.PartiallyChecked))
+        self.assertIn('重试', folder.text(1))
+        self.assertIn('断线', messages[-1])
+        folder.setExpanded(False)
+        tree.apply_filter('旁边')
+        pan_ui.PanCard.download(card)
+        self.assertIn('重试', messages[-1])
+        self.assertFalse(card.adding)
+        tree.clear_filter()
+        folder.setExpanded(True)
+        tree._on_list_progress(preview)
+        replies.pop()(entries, '')
+        self.assertEqual(folder.childCount(), 1000)
+        self.assertFalse(tree.loading_partly_picked())
+        self.assertEqual([e['id'] for e in tree.picked()], [e['id'] for e in entries if e['id'] != '2'] + ['other'])
+
+    def test_pan_changed_preview(self):
+        """完整结果中同一个 ID 已换了文件，不能再交出旧文件名或把新件自动加入。"""
+        import shiboken6
+        from app import pan_ui
+        replies, messages = [], []
+        engine = types.SimpleNamespace(list_progress=types.SimpleNamespace(connect=lambda cb: None),
+                                       call=lambda method, params, cb: replies.append(cb))
+        card = types.SimpleNamespace(engine=engine, session='test', adding=False,
+                                     win=types.SimpleNamespace(notify=lambda msg, role: messages.append(msg)))
+        tree = card.tree = pan_ui.PanTree(card)
+        self.addCleanup(shiboken6.delete, tree)
+        tree.add_entries(None, [dict(id='dir', name='文件夹', isDir=True), dict(id='other', name='旁边')])
+        folder = tree.topLevelItem(0)
+        folder.setExpanded(True)
+        first = dict(id='1', name='原文件', size=10)
+        tree._on_list_progress(dict(sessionId='test', dirId='dir', entries=[first]))
+        replies.pop()([dict(first, name='新文件'), dict(id='2', name='第二项')], '')
+        self.assertEqual(folder.child(0).text(0), '新文件')
+        self.assertEqual([e['id'] for e in tree.picked()], ['other'])
+        self.assertIn('重新勾选', messages[-1])
 
     def test_batch_pages(self):
         from . import _TMP
@@ -514,6 +673,72 @@ class SettingsPanelTest(unittest.TestCase):
                 self.assertIs(last, rows()[-1])
                 self.assertTrue(last.action.isHidden())
                 area.close()
+
+    def test_pan_batch_refresh_and_reconnect(self):
+        """用引擎实际事件刷新，千项批次的末页不能被重连时的空列表重置。"""
+        from . import _TMP
+        import shiboken6
+        from app import pan, pan_ui
+        from PySide6.QtCore import Qt
+        eng = pan.Engine()
+        self.addCleanup(shiboken6.delete, eng)
+        eng.alive = True
+        tasks = [dict(id=str(i), name=f'文件{i}', size=10000000, status=pan.PAUSED) for i in range(1, 1001)]
+        tasks[-1]['status'] = pan.RUNNING
+        eng._on_task_list(tasks, '', 0)
+        batch = pan.Batch(dict(id=1, provider='quark', share_id='', title='文件夹', url='', save_dir=_TMP,
+                               task_ids=[t['id'] for t in tasks], ts=0, state='active', record_id=0))
+        view = pan_ui.PanBatchView(types.SimpleNamespace(pan=eng, cloud_status=lambda g: ('', None)), batch, False)
+        self.addCleanup(shiboken6.delete, view)
+        eng.tasks_changed.connect(lambda *_: view.refresh())
+        eng.progress.connect(lambda *_: view.refresh())
+        view.more_btn.click()
+        view.last_page.click()
+        for speed in (8000000, 100000, 0, 2000000):
+            eng._dispatch(dict(event='progress', data=dict(items=[dict(id='1000', speed=speed, downloaded=3000000)])))
+            self.assertEqual(batch.stats(eng)['speed'], speed)
+            self.assertEqual('/s' in view.detail.accessibleName(), bool(speed))
+            self.assertEqual((view.expanded, view.page, view.file_rows[-1].task_id), (True, 19, '1000'))
+        failed = dict(tasks[-1], status=pan.FAILED, error='EOF')
+        eng._dispatch(dict(event='tasks', data=dict(updated=[failed])))
+        self.assertIn('EOF', view.reason.text())
+        self.assertTrue(view.login_btn.isHidden())
+        eng._dispatch(dict(event='tasks', data=dict(updated=[dict(failed, notice='保留原有文件')])))
+        with self.subTest('明细中新增提示'):
+            self.assertIn('保留原有文件', view.file_rows[-1].state.toolTip())
+        eng._clear_progress()
+        eng.alive = True
+        view.refresh()
+        with self.subTest('重连中不能误报删除'):
+            self.assertNotIn('删除', view.status.text())
+        eng._dispatch(dict(event='tasks', data=dict(updated=tasks[:2])))
+        self.assertTrue(all(row.isHidden() for row in view.file_rows))
+        self.assertEqual(view.status.text(), '等待中')
+        self.assertTrue(view.more_btn.isHidden())
+        self.assertFalse(view.b1.isEnabled())
+        removals = []
+        view.win.pan_delete_batch = lambda b: removals.append(len(b.task_ids))
+        view.b2.click()
+        self.assertEqual(removals, [])
+        self.assertNotEqual(view.contextMenuPolicy(), Qt.CustomContextMenu)
+        eng._on_task_list(tasks, '', 0)
+        self.assertEqual((view.expanded, view.page, view.file_rows[-1].task_id), (True, 19, '1000'))
+        self.assertFalse(view.file_rows[-1].isHidden())
+        # 重连失败可以重试；完整列表确认只剩一项时正常显示这一项。
+        eng._clear_progress()
+        eng.alive = True
+        eng._dispatch(dict(event='tasks', data=dict(updated=tasks[:2])))
+        eng._on_task_list(None, '失败', 0)
+        view.refresh()
+        self.assertIn('读取失败', view.status.text())
+        with patch.object(view.win, '_pan_retry_engine', create=True) as retry:
+            view.b1.click()
+            retry.assert_called_once()
+        eng._on_task_list(tasks[:1], '', 0)
+        self.assertEqual(view.status.text(), '已暂停')
+        self.assertTrue(view.b1.isEnabled())
+        self.assertTrue(view.b2.isEnabled())
+        self.assertEqual(view.contextMenuPolicy(), Qt.CustomContextMenu)
 
     def test_batch_login_button(self):
         """没登录、登录失效造成的失败：卡片上直接给登录按钮；登录好了只重试这些，别的原因失败的、别的网盘的不动"""
@@ -655,6 +880,12 @@ class PlainTitleTest(unittest.TestCase):
 
 
 class LogSafeTest(unittest.TestCase):
+    def test_drive_share_fields(self):
+        from app.core.redaction import redact
+        for key in ('pass', 'pass_code', 'pass_code_token', 'fid_token', 'pwd_id', '__pus', '__puus'):
+            self.assertNotIn('sampleSecret', redact(f'{{"{key}":"sampleSecret"}}'))
+            self.assertNotIn('sampleSecret', redact(f'https://example.invalid/?{key}=sampleSecret&size=5'))
+
     def test_quoted_fields(self):
         from app import logsafe
         for secret in ['"Access_Token" : "Xsample one"', "'sessionid' = 'Xsample two'",
@@ -717,6 +948,15 @@ class LogSafeTest(unittest.TestCase):
 
 class HelpGuideTest(unittest.TestCase):
     """新手帮助（长期要求：每次改功能都要同步帮助，使用文档/新手帮助.md 里有同样一份）"""
+
+    def test_current_folder_and_install_guidance(self):
+        from app.config import SUBFOLDER_MODES
+        doc = help_guide.markdown()
+        self.assertFalse('「按平台分文件夹」' in doc, '旧设置名')
+        self.assertIn('「自动分文件夹」', doc)
+        self.assertIn('「' + SUBFOLDER_MODES['platform'].split('（')[0] + '」', doc)
+        for unsafe in ('加入信任', '选继续安装就行', '仍要运行', '先卸载它再装'):
+            self.assertFalse(unsafe in doc, unsafe)
 
     def test_doc_is_in_sync(self):
         import gen_help
@@ -805,6 +1045,68 @@ class QrImportTest(unittest.TestCase):
 
 @needs('PySide6')
 class MirrorTargetTest(unittest.TestCase):
+    def test_pending_update_wait_and_cancel(self):
+        from app import update_ui
+        from unittest.mock import Mock
+        dlg = Mock(_run=1, _busy=True)
+        dlg._busy_count.return_value = 2
+        dlg._on_done = lambda *args: update_ui.UpdateDialog._on_done(dlg, *args)
+        with patch.object(update_ui.QTimer, 'singleShot') as timer:
+            dlg._on_done(1, 'setup', '')
+            dlg._finished.assert_not_called()
+            later = timer.call_args.args[-1]
+            update_ui.UpdateDialog._later(dlg)
+            dlg._busy_count.return_value = 0
+            later()
+            dlg._finished.assert_called_once_with('', 'cancel')
+            dlg._on_done(dlg._run, 'setup', '')
+            dlg._finished.assert_called_with('setup', '')
+
+    def test_install_after_saving_all_queues(self):
+        from unittest.mock import Mock
+        from app import update_mixin, install_update, task_store
+        win = update_mixin.UpdateMixin()
+        win.manager = Mock(tasks=[Mock(status=s) for s in (core.QUEUED, core.RUNNING, core.MERGING, core.PAUSED)])
+        win._pan_counts = Mock(return_value={'running': 1, 'queued': 1})
+        win.cloud = Mock()
+        win.cloud.pending.return_value = 1
+        win.ai = Mock()
+        win.ai.pending.return_value = 1         # 软件替 AI 工具下的，还有 AI 工具自己开的下载进程
+        win.settings = Mock()
+        win._quit, win._append_log = Mock(), Mock()
+        win._comment_dialogs = [Mock(running=True), Mock(running=False)]        # 转到后台的评论，一个还在抓
+        rel = {'digest': 'a' * 64, 'version': '9.0.0'}
+        self.assertEqual(win._update_busy_count(), 8)
+        win.ai.pending.assert_called_with(everyone=True)
+        with patch.object(update_mixin.ui, 'alert'), patch.object(task_store, 'save') as save, \
+                patch.object(install_update, 'launch') as launch:
+            win._install_update('test', rel)
+            save.assert_not_called()
+            win.manager.tasks = win.manager.tasks[-1:]
+            win._pan_counts.return_value = {'running': 0, 'queued': 0}
+            win.cloud.pending.return_value = 0
+            win._install_update('test', rel)        # 只剩 AI 工具在下，也要等
+            save.assert_not_called()
+            win.ai.pending.return_value = 0
+            win._install_update('test', rel)        # 只剩评论在抓，也要等
+            save.assert_not_called()
+            win._comment_dialogs[0].running = False
+            save.side_effect = OSError('disk full')
+            win._install_update('test', rel)
+            save.assert_called_once()
+            save.side_effect = None
+            win.cloud.checkpoint.return_value = False
+            win._install_update('test', rel)
+            launch.assert_not_called()
+            win.cloud.checkpoint.return_value = True
+            launch.side_effect = OSError('busy')
+            win._install_update('test', rel)
+            win._quit.assert_not_called()
+            launch.side_effect = None
+            win._install_update('test', rel)
+            launch.assert_called_with('test', rel['digest'])
+            win._quit.assert_called_once()
+
     def test_no_digest(self):
         from app import update_ui
         from unittest import mock
@@ -815,3 +1117,256 @@ class MirrorTargetTest(unittest.TestCase):
                 d = types.SimpleNamespace(direct=False, mirror=mirror, rel=rel, _set_status=mock.Mock())
                 update_ui.UpdateDialog._go_mirror(d)
                 self.assertEqual(show.call_args.args[0].toString(), expected)
+
+
+@needs('PySide6')
+class PanSubmissionTest(unittest.TestCase):
+    def window(self):
+        import shiboken6
+        from unittest.mock import Mock
+        from app import pan, pan_ui
+        win = pan_ui.PanMixin()
+        win.pan = pan.Engine()
+        self.addCleanup(shiboken6.delete, win.pan)
+        win.pan._send = Mock(return_value=True)
+        win.pan.alive = True
+        win.pan_batches, win.pan_lines, win.pan_views, win._cloud_flags, win._pan_receipts = {}, {}, {}, {}, {}
+        win.history = None
+        win._pan_add_view, win._pan_refresh_views, win._refresh_status = Mock(), Mock(), Mock()
+        win.notice = Mock()
+        win.cloud_wanted, win.cloud_flag_batch = Mock(return_value=True), Mock()
+        win.cloud_account = Mock(return_value='owner')
+        win.pan.tasks_changed.connect(win._pan_on_tasks)
+        return win
+
+    def test_missed_receipt(self):
+        from app import pan
+        for provider, action in [('quark', '_expire'), ('telegram', 'cancel')]:
+            with self.subTest(provider=provider, action=action):
+                win = self.window()
+                engine = win.pan
+                engine._on_task_list([], '', 0)
+                tasks = [dict(id=str(i), provider=provider, name=f'样本{i}', status=pan.PAUSED,
+                              batchId='batch', batchSize=2) for i in range(2)]
+                def done(result, error):
+                    if not error:
+                        win.pan_new_batch(None, provider, {}, '', '样本', '', result['added'])
+                engine._callbacks[1] = done
+                getattr(engine, action)(1)
+                engine._dispatch(dict(event='tasks', data=dict(updated=tasks[:1])))
+                self.assertFalse(win.pan_batches)
+                engine._dispatch(dict(id=1, result=dict(added=tasks)))
+                engine._dispatch(dict(event='tasks', data=dict(updated=tasks[1:])))
+                self.assertEqual([sorted(b.task_ids) for b in win.pan_batches.values()], [['0', '1']])
+                win.cloud_flag_batch.assert_not_called()
+                # 过期或取消后又收到成功回信，刷新或重连都不应重复登记。
+                engine._dispatch(dict(id=1, result=dict(added=tasks)))
+                engine._on_task_list(tasks, '', 0)
+                self.assertEqual(len(win.pan_batches), 1)
+                win._pan_add_view.assert_called_once()
+                win.cloud_flag_batch.assert_not_called()
+                fresh = self.window()
+                fresh.pan._on_task_list(tasks + [dict(id='old', status=pan.PAUSED)], '', 0)
+                self.assertEqual([sorted(b.task_ids) for b in fresh.pan_batches.values()], [['0', '1']])
+
+    def test_valid_reply_preserves_metadata(self):
+        from app import history, pan
+        for event_first in (False, True):
+            with self.subTest(event_first=event_first):
+                win = self.window()
+                win.history = history.History(':memory:')
+                self.addCleanup(win.history.conn.close)
+                engine = win.pan
+                engine._on_task_list([], '', 0)
+                task = dict(id='a', provider='quark', status=pan.PAUSED, batchId='a', batchSize=1,
+                            name='file', saveDir='out/sub')
+                def done(result, error):
+                    win.pan_new_batch(None, 'quark', dict(id='share', url='sample'), '', 'title', 'out', result['added'],
+                                      owner='owner')
+                engine._callbacks[1] = done
+                reply = dict(id=1, result=dict(added=[task]))
+                event = dict(event='tasks', data=dict(updated=[task]))
+                for msg in ([event, reply] if event_first else [reply, event]):
+                    engine._dispatch(msg)
+                engine._dispatch(reply)
+                b, = win.pan_batches.values()
+                self.assertEqual((b.title, b.share_id, b.url, b.save_dir), ('title', 'share', 'sample', 'out'))
+                saved, = win.history.batches()
+                self.assertEqual((saved['title'], saved['share_id'], saved['url'], saved['save_dir']),
+                                 ('title', 'share', 'sample', 'out'))
+                win.cloud_flag_batch.assert_called_once_with(b.id)
+
+    def test_removed_and_switched_account(self):
+        from unittest.mock import Mock
+        from app import pan
+        win = self.window()
+        win._pan_drop_views, win._pan_add_line = Mock(), Mock()
+        win.pan._on_task_list([], '', 0)
+        def sample(tid):
+            return dict(id=tid, provider='quark', name='file', status=pan.PAUSED, batchId=tid, batchSize=1)
+        a, b = sample('a'), sample('b')
+        win.pan._dispatch(dict(event='tasks', data=dict(updated=[a])))
+        old, = win.pan_batches.values()
+        win.pan.call = lambda method, params, cb: cb({}, '')
+        win.pan_clear_batch(old)
+        win.pan._dispatch(dict(event='tasks', data=dict(updated=[b], removed=['a'])))
+        current, = win.pan_batches.values()
+        self.assertNotEqual(old.id, current.id)
+        win.pan_new_batch(Mock(), 'quark', {}, '', 'late', 'late', [a], owner='owner')
+        win._pan_add_line.assert_not_called()
+        self.assertNotIn('a', win.pan.tasks)
+        win.pan_new_batch(None, 'quark', {}, '', 'valid', 'out', [b], owner='another')
+        self.assertEqual(current.title, 'valid')
+        win.cloud_flag_batch.assert_not_called()
+
+    def test_repeat_requires_explicit_choice(self):
+        import shiboken6
+        from unittest.mock import Mock
+        from PySide6.QtCore import QObject
+        from app import pan_ui, tg_ui
+        for cls, direct in ((pan_ui.PanCard, False), (tg_ui.TgCard, False), (tg_ui.TgCard, True)):
+            with self.subTest(card=cls.__name__, private=direct):
+                card = QObject()
+                card.direct = direct
+                self.addCleanup(shiboken6.delete, card)
+                card.download = types.MethodType(cls.download, card)
+                card.win, card.engine = self.window(), Mock()
+                card.session, card.provider, card.save_dir = 's', 'quark', 'out'
+                card.adding, card.result, card.tree = False, {}, Mock()
+                card._stage_blocked = False
+                card.win.pan_adding, card.res, card.share_url = [], {}, Mock(return_value='')
+                card.link, card.pwd, card.list = {}, '', None
+                card.dl_btn, card.add_label, card._update_summary = Mock(), Mock(), Mock()
+                card.picked = card.tree.picked = Mock(return_value=[dict(id='1', name='sample')])
+                card.file_state = Mock(return_value='')
+                card.tree.failed_preview_picked.return_value = card.tree.loading_partly_picked.return_value = False
+                card.download()
+                call = card.engine.call
+                self.assertEqual(call.call_args.args[1]['repeatBatch'], '')
+                with patch.object(pan_ui.ui, 'confirm', return_value=False):
+                    call.call_args.args[2](dict(duplicate='original'), '')
+                self.assertEqual(call.call_count, 1)
+                card.download()
+                with patch.object(pan_ui.ui, 'confirm', return_value=True):
+                    call.call_args.args[2](dict(duplicate='original'), '')
+                self.assertEqual(call.call_count, 3)
+                self.assertEqual(call.call_args.args[1]['repeatBatch'], 'original')
+                # 已经通过任务事件建卡，又手动移除，这时正常回信也不能重新标成排队。
+                card.win.pan_new_batch, card.win.notify = Mock(return_value=None), Mock()
+                card.queued, card.checked = set(), {'1'}
+                call.call_args.args[2](dict(added=[dict(id='late')]), '')
+                self.assertFalse(card.queued)
+                card.win.notify.assert_not_called()
+
+
+class NeutralHooksTest(unittest.TestCase):
+    """默认字体常量、pan-engine extra_env 钩子与浏览器 _kill_pid 辅助函数"""
+
+    def test_danmaku_default_font(self):
+        from app import danmaku
+        self.assertEqual(danmaku.DEFAULT_FONT, 'Microsoft YaHei')
+        self.assertIn('Style: Danmaku,Microsoft YaHei,', danmaku.to_ass([]))
+        with patch.object(danmaku, 'DEFAULT_FONT', 'CustomCJK'):
+            self.assertIn('Style: Danmaku,CustomCJK,', danmaku.to_ass([]))
+            self.assertIn('Style: Danmaku,ExplicitFont,', danmaku.to_ass([], font='ExplicitFont'))
+
+    @needs('PySide6')
+    def test_theme_font_constants(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        from app import theme
+        QApplication.instance() or QApplication([])
+        self.assertEqual(theme.DEFAULT_SANS, 'Microsoft YaHei UI')
+        self.assertEqual(theme.MONO, 'Consolas')
+        with patch.object(theme, 'MONO', 'TestMono'), patch.object(theme, 'SANS', 'TestSans'):
+            self.assertIn('font-family: TestMono, "TestSans";', theme.stylesheet())
+
+    @needs('PySide6')
+    def test_pan_extra_env_hook(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        from app import pan
+        QApplication.instance() or QApplication([])
+        fake_exe = os.path.join(_TMP, 'fake-pan-engine')
+        open(fake_exe, 'wb').close()
+        seen_envs = []
+
+        def fake_popen(cmd, **kw):
+            seen_envs.append(kw.get('env'))
+            raise OSError('stop after capturing env')
+
+        eng = pan.Engine()
+        with patch.object(pan, 'engine_path', lambda: fake_exe), \
+                patch.object(pan, 'migrate_pandl_accounts', lambda: None), \
+                patch.object(pan.subprocess, 'Popen', fake_popen):
+            with patch.object(pan, 'extra_env', None):
+                eng.start(_TMP)
+            with patch.object(pan, 'extra_env', lambda: {'PAN_TEST_HOOK': '1'}):
+                eng.start(_TMP)
+        self.assertEqual(len(seen_envs), 2)
+        self.assertIsNone(seen_envs[0])
+        self.assertEqual(seen_envs[1]['PAN_TEST_HOOK'], '1')
+
+    def test_browser_kill_pid_helper(self):
+        from unittest.mock import Mock
+        from app import browser
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append((cmd, kw))
+            return Mock(returncode=0)
+
+        with patch.object(os, 'name', 'nt'), patch.object(browser.subprocess, 'run', fake_run):
+            browser._kill_pid(123)
+            browser._kill_pid(456, force=True)
+        self.assertEqual([c[0] for c in calls], [
+            ['taskkill', '/PID', '123'],
+            ['taskkill', '/F', '/T', '/PID', '456'],
+        ])
+
+        if os.name == 'posix':
+            import signal
+            from unittest.mock import call
+            with patch.object(os, 'kill') as kill:
+                browser._kill_pid(123)
+                browser._kill_pid(456, force=True)
+                self.assertEqual(kill.call_args_list, [call(123, signal.SIGTERM), call(456, signal.SIGKILL)])
+
+        killed = []
+        b = object.__new__(browser.Browser)
+        b.proc = Mock(pid=789)
+        b.proc.poll.return_value = None
+        b._port_file = os.path.join(_TMP, 'nonexistent_port_file')
+        if os.name == 'posix':
+            with patch.object(os, 'killpg') as killpg:
+                b.kill()
+                killpg.assert_called_once_with(789, signal.SIGKILL)
+        with patch.object(os, 'name', 'nt'), patch.object(browser, '_kill_pid', lambda pid, force=False: killed.append((pid, force))):
+            b.kill()
+        self.assertEqual(killed, [(789, True)])
+
+        killed.clear()
+        seq = [[(10, True), (11, False)], [(11, False)]]
+        with patch.object(browser, 'profile_processes', lambda: seq.pop(0) if seq else []), \
+                patch.object(browser, '_kill_pid', lambda pid, force=False: killed.append((pid, force))), \
+                patch.object(browser.time, 'sleep', lambda _: None):
+            browser.close_plain(timeout=0)
+        self.assertEqual(killed, [(10, False), (10, True), (11, True)])
+
+
+@unittest.skipUnless(os.name == 'posix', 'Linux / macOS 文件管理器')
+class RevealTest(unittest.TestCase):
+    def test_reveal_existing_and_missing(self):
+        from app import sysopen
+        with tempfile.TemporaryDirectory(dir=_TMP) as root, patch.object(sysopen, 'open_path') as opened:
+            folder = os.path.join(root, '文件夹')
+            os.mkdir(folder)
+            self.assertTrue(sysopen.reveal(folder))
+            opened.assert_called_with(root)
+            self.assertTrue(sysopen.reveal(folder, inside=True))
+            opened.assert_called_with(folder)
+            self.assertTrue(sysopen.reveal(os.path.join(folder, '已删除', '视频.mp4')))
+            opened.assert_called_with(folder)
+            opened.side_effect = OSError
+            self.assertFalse(sysopen.reveal(folder))
+            self.assertFalse(sysopen.reveal(''))

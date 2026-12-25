@@ -261,10 +261,9 @@ class Browser:
             args += ['--headless=new', '--disable-gpu', '--mute-audio']
         args += [*extra, url]
         # 这个进程在软件的 Job 里：软件退出（包括崩溃）时它跟着结束，不会留下开着调试端口的浏览器
-        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL,
-                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-                                     start_new_session=os.name != 'nt')   # 自成一组，退出时整组结束
+        from .stdio import quiet_popen
+        self.proc = quiet_popen(args, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                                start_new_session=os.name != 'nt')
         try:
             self.cdp = Cdp(self._wait_ws())
         except Exception as fallback:
@@ -330,8 +329,7 @@ class Browser:
         if self.proc.poll() is None:
             # 浏览器是多进程的：连它启动的子进程一起结束
             if os.name == 'nt':
-                subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.proc.pid)], capture_output=True,
-                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                _kill_pid(self.proc.pid, force=True)
             else:
                 try:
                     os.killpg(self.proc.pid, signal.SIGKILL)      # 启动时 setsid，pid 就是组号
@@ -403,9 +401,9 @@ def open_plain(url, name=''):
     close_window()                      # 一个配置目录同一时间只能有一个浏览器：先关掉嗅探 / 刷新开着的
     if profile_processes():
         close_plain()
-    subprocess.Popen([exe, f'--user-data-dir={_make_profile(name)}', '--no-first-run', '--no-default-browser-check',
-                      '--disable-background-mode', url],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    from .stdio import quiet_popen
+    quiet_popen([exe, f'--user-data-dir={_make_profile(name)}', '--no-first-run', '--no-default-browser-check',
+                 '--disable-background-mode', url])
 
 
 def plain_open():
@@ -413,10 +411,10 @@ def plain_open():
     return any(main for _pid, main in profile_processes())
 
 
-def _end_process(pid, force=False):
+def _kill_pid(pid, force=False):
     """结束一个进程（force=True 时连子进程一起强杀）。"""
     if os.name == 'nt':
-        args = ['taskkill'] + (['/F'] if force else []) + ['/T', '/PID', str(pid)]
+        args = ['taskkill'] + (['/F', '/T'] if force else []) + ['/PID', str(pid)]
         subprocess.run(args, capture_output=True, creationflags=_NO_WINDOW)
         return
     try:
@@ -430,13 +428,13 @@ def close_plain(timeout=10):
     procs = profile_processes()
     for pid, main in procs:
         if main:
-            _end_process(pid)
+            _kill_pid(pid)
     t0 = time.monotonic()
     while procs and time.monotonic() - t0 < timeout:
         time.sleep(0.5)
         procs = profile_processes()
     for pid, _main in procs:
-        _end_process(pid, force=True)
+        _kill_pid(pid, force=True)
     if procs:
         time.sleep(1)
 

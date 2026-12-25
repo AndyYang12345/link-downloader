@@ -13,6 +13,8 @@
 安装包打好以后，用 pkg_check.py 查安装包。"""
 import collections
 import contextlib
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -24,7 +26,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOGS = os.path.join(tempfile.gettempdir(), 'vd_check', f'{time.strftime("%m%d-%H%M%S")}-{os.getpid()}')       # 两份一起跑，不会互相盖掉
-TAGS = ['-tags', 'nowebtorrent,purego_utp']             # 和正式编译一样的标签
+TAGS = ['-tags', 'nowebtorrent,purego_utp,nosqlite']    # 和正式编译一样的标签
 LIMIT = 30 * 60                                         # 一项最多跑几秒
 FLAGS = {'--race': 'race', '--net': 'net', '--bare': 'bare', '--no-ffmpeg': 'no_ffmpeg'}       # 命令里的写法 → checks() 的参数
 EARLY = re.compile(r'e: |.+ > .+ FAILED$|\s+(java\.lang\.AssertionError|org\.junit\.\w+): |\s*--- FAIL: |FAIL\t|panic: |\S+\.go:\d+:\d+: |(FAIL|ERROR): \w+ \(')
@@ -76,7 +78,7 @@ def checks(race=False, net=False, bare=False, no_ffmpeg=False):
                 {'GRADLE_OPTS': '-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8', **java()})
     return {
         '两端一致性': test('consistency'),
-        '没用到的变量和拼错的名字': py('-m', 'pyflakes', 'app', 'tools', 'android/app/src/main/python', 'main.py'),
+        '没用到的变量和拼错的名字': py('-m', 'pyflakes', 'app', 'link_agent', 'tools', 'android/app/src/main/python', 'main.py', 'agent_main.py'),
         '不该公开的东西': py('tools/no_leak.py'),
         'README 和使用文档': py('tools/check_readme.py', *['--net'] * net),
         '按钮名': py('tools/check_labels.py'),
@@ -86,6 +88,7 @@ def checks(race=False, net=False, bare=False, no_ffmpeg=False):
         '审计用例': test('audit_281'),
         '内核接口和自动退回': test('kernel'),
         '主窗口冒烟测试': test('gui_smoke'),
+        'AI 助手测试': test('agent'),
         'Go 格式': py('tools/check_gofmt.py'),
         'Go vet': go('vet'),
         'Go vet（安卓）': go('vet', GOOS='android', GOARCH='arm64'),
@@ -105,8 +108,11 @@ def java():
 
 
 def environment(more):
-    """代理去掉：测试用的是本机的假服务器，走代理就连不上了"""
+    """代理去掉：测试用的是本机的假服务器，走代理就连不上了。
+    临时文件夹写全名：GitHub 的 Windows 给的是短写法（C:\\Users\\RUNNER~1\\…），软件会换成全名，测试拿两种写法一比就对不上"""
     env = {k: v for k, v in os.environ.items() if not k.upper().endswith('_PROXY')}
+    if os.name == 'nt':
+        env['TEMP'] = env['TMP'] = os.path.realpath(tempfile.gettempdir())
     return {**env, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8', **more}
 
 
@@ -196,11 +202,44 @@ def finished(text):
     return bool(re.search(r'^Ran \d+ tests? in [\d.]+s\n+OK\b', text, re.M))
 
 
+def log_identity(path):
+    with open(path, 'rb') as f:
+        info = os.fstat(f.fileno())
+        return [info.st_dev, info.st_ino, info.st_mtime_ns, hashlib.file_digest(f, 'sha256').hexdigest()]
+
+
 def tidy(keep=10):
     """以前留下的日志只留最近几次的"""
     folder = os.path.dirname(LOGS)
-    for old in sorted((os.path.join(folder, x) for x in os.listdir(folder)), key=os.path.getmtime)[:-keep]:
-        shutil.rmtree(old, True) if os.path.isdir(old) else os.remove(old)
+    ready = []
+    for name in os.listdir(folder):
+        if not re.fullmatch(r'\d{4}-\d{6}-\d+', name):
+            continue
+        path = os.path.join(folder, name)
+        # 只轮换本工具已经写完的目录。另一轮检查可能仍在跑，或刚刚完成清理。
+        try:
+            if (path != LOGS and not os.path.islink(path) and not os.path.isjunction(path)
+                    and os.path.isfile(os.path.join(path, '.finished'))):
+                ready.append((os.path.getmtime(path), path))
+        except FileNotFoundError:
+            continue
+    for _, old in sorted(ready, reverse=True)[max(0, keep - 1):]:
+        with contextlib.suppress(OSError, UnicodeError, json.JSONDecodeError):
+            files = set(os.listdir(old))
+            if '.finished' not in files or any(os.path.islink(os.path.join(old, f)) for f in files):
+                continue
+            with open(os.path.join(old, '.finished'), encoding='utf-8') as f:
+                logs = json.load(f)
+            if not isinstance(logs, dict) or files != set(logs) | {'.finished'}:
+                continue
+            # 即使名字全都一样，也可能有文件已被换掉。核完一整组再清理。
+            if any(not name.endswith('.log') or not os.path.isfile(os.path.join(old, name))
+                   or log_identity(os.path.join(old, name)) != saved for name, saved in logs.items()):
+                continue
+            for name in logs:
+                os.remove(os.path.join(old, name))
+            os.remove(os.path.join(old, '.finished'))
+            os.rmdir(old)
 
 
 def pick(words, names):
@@ -232,11 +271,12 @@ def main():
     todo = {n: c for n, c in todo.items() if n in names or not words}
     os.makedirs(LOGS)
     tidy()
-    rows, start = [], time.monotonic()
+    rows, logs, start = [], {}, time.monotonic()
     for name, (cmd, folder, env) in todo.items():
         print(f'{name} …', end=' ', flush=True)
         t = time.monotonic()
         ok, said, log = run(name, cmd, folder, env)
+        logs[os.path.basename(log)] = log_identity(log)
         rows.append((name, ok, said, time.monotonic() - t))
         print(f'{"过" if ok else "不过！！"}  {said}（{rows[-1][3]:.0f} 秒）', flush=True)
         with open(log, encoding='utf-8', errors='replace') as f:
@@ -246,6 +286,8 @@ def main():
         if os.environ.get('GITHUB_ACTIONS'):                # 那台机器用完就没了，日志整份打出来，折着
             print('::group::完整的输出\n' + ''.join(lines).rstrip() + '\n::endgroup::', flush=True)
     github(rows)
+    with open(os.path.join(LOGS, '.finished'), 'x', encoding='utf-8') as f:
+        json.dump(logs, f)
     failed = [name for name, ok, *_ in rows if not ok]
     print(f'\n{len(todo)} 项，{len(todo) - len(failed)} 项过，用了 {(time.monotonic() - start) / 60:.1f} 分钟。日志在 {LOGS}')
     if failed:
