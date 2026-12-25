@@ -234,6 +234,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
     var tab by remember { mutableStateOf("home") }
     var librarySubTab by remember { mutableStateOf("favorites") } // favorites / watchlist / history
     var scanningLocal by remember { mutableStateOf(false) }
+    var scanDirs by remember(source.pluginId) { mutableStateOf(Storage.listPluginScanDirs(ctx, source.pluginId)) }
     var showFavMoreMenu by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf("") }
@@ -629,7 +630,20 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
         }
     }
 
-    // 在「下载」页且有进行中任务时自动轮询进度
+    fun triggerLocalScan() {
+        if (scanningLocal) return
+        scanningLocal = true
+        callApi("download_action", JSONObject().put("action", "scan_local").put("payload", JSONObject())) { r ->
+            scanningLocal = false
+            val d = r.optJSONObject("data")
+            val msg = d?.optString("message").orEmpty()
+            vm.toast(if (r.optBoolean("ok")) msg.ifBlank { "扫描完成" } else r.optString("error", "扫描失败"))
+            loadDownloads()
+            loadLibrary()
+        }
+    }
+
+    // 在「下载」页且有进行中任务时自动轮询进度；任务结束后再刷新一次确保新完成视频立刻进入本地库
     LaunchedEffect(tab, downloadTasks.any { it.isActive }) {
         if (tab == "downloads" && downloadTasks.any { it.isActive }) {
             while (tab == "downloads") {
@@ -637,6 +651,14 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 loadDownloads()
             }
         }
+    }
+
+    val addScanDirLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val (_, label) = Storage.addPluginScanDir(ctx, source.pluginId, uri)
+        scanDirs = Storage.listPluginScanDirs(ctx, source.pluginId)
+        vm.toast("已添加扫描目录「$label」，正在扫描…")
+        triggerLocalScan()
     }
 
     val exportFavLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -1038,11 +1060,8 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         else -> downloadedItems.filter { it.group == activeDlGroup }
                     }
                     val playableLocal = filteredDownloads.filter { it.exists && it.localUri.isNotEmpty() }
-                    val knownUris = downloadedItems.map { it.localUri }.filter { it.isNotEmpty() }.toSet()
-                    val knownUrls = downloadedItems.map { it.watchUrl }.filter { it.isNotEmpty() }.toSet()
-                    val shownTasks = downloadTasks.filter { t ->
-                        t.status != "done" || (t.savedUri.isNotEmpty() && t.savedUri !in knownUris && t.url !in knownUrls)
-                    }
+                    // 已完成的任务直接归入下方「本地已下载」，不再留在队列挤占屏幕
+                    val shownTasks = downloadTasks.filter { it.status != "done" }
                     LazyColumn(
                         Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = contentBottomPad),
@@ -1083,19 +1102,19 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                         icon = LineIcons.Search,
                                         tint = P.accent,
                                         modifier = Modifier.weight(1f),
-                                    ) {
-                                        if (!scanningLocal) {
-                                            scanningLocal = true
-                                            callApi("download_action", JSONObject().put("action", "scan_local").put("payload", JSONObject())) { r ->
-                                                scanningLocal = false
-                                                val d = r.optJSONObject("data")
-                                                val msg = d?.optString("message").orEmpty()
-                                                vm.toast(if (r.optBoolean("ok")) msg.ifBlank { "扫描完成" } else r.optString("error", "扫描失败"))
-                                                loadDownloads()
-                                                loadLibrary()
-                                            }
-                                        }
-                                    }
+                                    ) { triggerLocalScan() }
+                                    CompactToolChip(
+                                        label = "+ 扫描目录",
+                                        icon = LineIcons.Folder,
+                                        tint = P.accent,
+                                        modifier = Modifier.weight(1f),
+                                    ) { addScanDirLauncher.launch(null) }
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
                                     CompactToolChip(
                                         label = "新建分组",
                                         icon = LineIcons.FolderPlus,
@@ -1119,6 +1138,38 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                                 loadLibrary()
                                             } else {
                                                 vm.toast(r.optString("error", "清理失败"))
+                                            }
+                                        }
+                                    }
+                                }
+                                if (scanDirs.isNotEmpty()) {
+                                    Spacer(Modifier.height(8.dp))
+                                    Text("已授权扫描目录（点 × 移除）：", fontSize = 11.sp, color = P.text3)
+                                    Spacer(Modifier.height(4.dp))
+                                    FlowRow(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        scanDirs.forEach { (uriStr, label) ->
+                                            val shortLbl = label.substringAfterLast('/').ifBlank { label }
+                                            Row(
+                                                Modifier
+                                                    .clip(CircleShape)
+                                                    .background(P.subtle)
+                                                    .border(1.dp, P.border, CircleShape)
+                                                    .clickable {
+                                                        Storage.removePluginScanDir(ctx, source.pluginId, uriStr)
+                                                        scanDirs = Storage.listPluginScanDirs(ctx, source.pluginId)
+                                                        vm.toast("已移除扫描目录「$shortLbl」")
+                                                    }
+                                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                LIcon(LineIcons.Folder, P.text2, 12.dp)
+                                                Text(shortLbl, fontSize = 11.sp, color = P.text2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text("×", fontSize = 12.sp, color = P.text3)
                                             }
                                         }
                                     }
@@ -1276,7 +1327,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                             item(key = "dl-local-empty") {
                                 CardBox {
                                     Text(
-                                        if (activeDlGroup.isEmpty()) "暂无已登记的本地视频。若之前已在旧版本或其他目录下载过视频，请点上方「扫描本地」自动导入。"
+                                        if (activeDlGroup.isEmpty()) "暂无已登记的本地视频。若已在手机其它目录（如点号隐藏文件夹）存放了视频，请点上方「+ 扫描目录」选中该文件夹即可立即导入。"
                                         else "当前分组下还没有视频；点击任意视频卡片右下角「⋮」或长按多选即可移入该分组。",
                                         fontSize = 13.sp,
                                         color = P.text3,
@@ -1608,11 +1659,12 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                             val cleanSub = downloadSubfolder.trim().trimStart('.').ifEmpty { defaultSub }
                             val locDesc = when {
                                 useAppPrivate -> "插件独立私有库（Android/data/.../Movies/$cleanSub）"
+                                privateSave && Storage.tree(ctx) == null -> "插件独立私有库（自动规避系统改名 _.${cleanSub}）"
                                 privateSave -> "隐藏目录（${Storage.describe(ctx)}/.$cleanSub）"
                                 else -> "外部目录（${Storage.describe(ctx)}/$cleanSub）"
                             }
                             Text(
-                                "当前保存位置：$locDesc。推荐使用「插件独立私有库」：不走宿主下载目录设置、鸿蒙/安卓图库永不收录、不生成 _.nomedia，且支持完整的创建分组/移动/物理删除。",
+                                "当前保存位置：$locDesc。鸿蒙 / Android 11+ 在公开下载目录会强行把 .nomedia 和 .$cleanSub 改名为 _.nomedia / _.$cleanSub，因此开启私密模式时会自动保存至插件独立私有库（系统图库永不收录，支持完整分组管理与一键导出）。",
                                 fontSize = 12.sp,
                                 color = P.text3,
                                 lineHeight = 18.sp,
@@ -1644,8 +1696,8 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Column(Modifier.weight(1f)) {
-                                    Text("外部目录私密隐藏（点号目录）", fontSize = 14.sp, color = P.text)
-                                    Text("未开独立私有库时，存到 .$cleanSub 隐藏目录以避开鸿蒙/安卓相册收录（不写 _.nomedia）", fontSize = 12.sp, color = P.text3)
+                                    Text("私密模式（鸿蒙/安卓防图库收录）", fontSize = 14.sp, color = P.text)
+                                    Text("开启后默认存至插件独立私有库（不再向公开目录写入会被系统改名的 _.$cleanSub / _.nomedia）", fontSize = 12.sp, color = P.text3)
                                 }
                                 Switch(checked = privateSave, onCheckedChange = { privateSave = it })
                             }

@@ -508,7 +508,10 @@ class PluginHostMixin:
         added = 0
         seen_dirs: set[str] = set()
         for raw_sub in (subfolders or ()):
-            root = self._resolve_local_root(raw_sub)
+            if isinstance(raw_sub, str) and os.path.isabs(raw_sub) and os.path.isdir(raw_sub):
+                root = raw_sub
+            else:
+                root = self._resolve_local_root(raw_sub)
             abs_root = os.path.abspath(root)
             if abs_root in seen_dirs or not os.path.isdir(abs_root):
                 continue

@@ -54,14 +54,77 @@ object Storage {
         return u.takeIf { ctx.contentResolver.persistedUriPermissions.any { p -> p.uri == u && p.isWritePermission } }
     }
 
-    /** 选好文件夹后：记住授权（重启手机也有效），放掉以前选的那个 */
+    /** 选好文件夹后：记住授权（重启手机也有效），放掉以前选的那个（保留插件自定义扫描目录授权） */
     fun chooseTree(ctx: Context, uri: Uri) {
         val r = ctx.contentResolver
         val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         r.takePersistableUriPermission(uri, flags)
-        r.persistedUriPermissions.filter { it.uri != uri }.forEach { runCatching { r.releasePersistableUriPermission(it.uri, flags) } }
+        val keepScanUris = allPluginScanUriStrings(ctx)
+        r.persistedUriPermissions
+            .filter { it.uri != uri && it.uri.toString() !in keepScanUris }
+            .forEach { runCatching { r.releasePersistableUriPermission(it.uri, flags) } }
         prefs(ctx).edit().putString("save_tree", uri.toString()).putString("save_location", "tree").apply()
         applyHide(ctx)
+    }
+
+    private fun pluginScanPrefs(ctx: Context) = ctx.getSharedPreferences("plugin_scan_dirs", Context.MODE_PRIVATE)
+
+    private fun allPluginScanUriStrings(ctx: Context): Set<String> {
+        val out = HashSet<String>()
+        pluginScanPrefs(ctx).all.values.forEach { v ->
+            val raw = v as? String ?: return@forEach
+            runCatching {
+                val arr = org.json.JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val u = arr.optJSONObject(i)?.optString("uri").orEmpty()
+                    if (u.isNotEmpty()) out.add(u)
+                }
+            }
+        }
+        return out
+    }
+
+    /** 列出插件已添加的自定义扫描目录（仅返回仍保有系统读取授权的目录）。 */
+    fun listPluginScanDirs(ctx: Context, pluginId: String): List<Pair<String, String>> {
+        val raw = pluginScanPrefs(ctx).getString(pluginId, "[]").orEmpty()
+        val persisted = ctx.contentResolver.persistedUriPermissions
+            .filter { it.isReadPermission }
+            .map { it.uri.toString() }
+            .toSet()
+        return buildList {
+            runCatching {
+                val arr = org.json.JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val u = o.optString("uri").trim()
+                    val lbl = o.optString("label").trim().ifBlank { treeLabel(Uri.parse(u)) }
+                    if (u.isNotEmpty() && u in persisted) add(u to lbl)
+                }
+            }
+        }
+    }
+
+    /** 添加一个自定义扫描目录（经 SAF OpenDocumentTree 持久化读写授权，支持点号隐藏目录与文件管理器移入的文件）。 */
+    fun addPluginScanDir(ctx: Context, pluginId: String, uri: Uri): Pair<String, String> {
+        val r = ctx.contentResolver
+        val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching { r.takePersistableUriPermission(uri, rwFlags) }
+            .onFailure { runCatching { r.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
+        val uStr = uri.toString()
+        val label = treeLabel(uri)
+        val existing = listPluginScanDirs(ctx, pluginId).filterNot { it.first == uStr } + (uStr to label)
+        val arr = org.json.JSONArray()
+        existing.forEach { (u, lbl) -> arr.put(org.json.JSONObject().put("uri", u).put("label", lbl)) }
+        pluginScanPrefs(ctx).edit().putString(pluginId, arr.toString()).apply()
+        return uStr to label
+    }
+
+    /** 移除一个已添加的自定义扫描目录。 */
+    fun removePluginScanDir(ctx: Context, pluginId: String, uriStr: String) {
+        val keep = listPluginScanDirs(ctx, pluginId).filterNot { it.first == uriStr }
+        val arr = org.json.JSONArray()
+        keep.forEach { (u, lbl) -> arr.put(org.json.JSONObject().put("uri", u).put("label", lbl)) }
+        pluginScanPrefs(ctx).edit().putString(pluginId, arr.toString()).apply()
     }
 
     /** 给用户看的文件夹名：「内部存储/Movies/.私密」「SD 卡/视频」 */
@@ -184,7 +247,11 @@ object Storage {
         val clean = safeSubfolder(subfolder)
         if (clean == "@app" || clean.startsWith("@app/")) {
             val inner = clean.removePrefix("@app").trimStart('/')
-            return if (inner.isEmpty()) "「App 私有库」" else "「App 私有库/$inner」"
+            return if (inner.isEmpty()) "「插件独立私有库」" else "「插件独立私有库/$inner」"
+        }
+        if (tree == null && clean.startsWith(".")) {
+            val inner = clean.trimStart('.')
+            return if (inner.isEmpty()) "「插件独立私有库」" else "「插件独立私有库/$inner」"
         }
         val suffix = if (clean.isEmpty()) "" else "/$clean"
         if (tree != null) return "「${treeLabel(tree)}$suffix」"
@@ -192,17 +259,22 @@ object Storage {
         return "「${folder(location(ctx), mime.startsWith("video/"))}$suffix」"
     }
 
-    /** 下载好的视频、音频（主文件）：插件 @app/ 独立私有库不走宿主保存位置；点号隐藏目录也不写入系统影片库 */
+    /** 下载好的视频、音频（主文件）：插件 @app/ 独立私有库不走宿主保存位置；
+     *  在无 SAF 自选树时，点号隐藏目录（如 .xxx）会被鸿蒙/Android 11+ MediaStore 强制改名为 _.xxx，
+     *  因此自动转存至插件独立私有库，杜绝生成 _.xxx 伪隐藏目录。 */
     fun saveMedia(ctx: Context, src: File, displayName: String, mime: String, tree: Uri?,
                   subfolder: String, isCancelled: () -> Boolean): Written {
         val sub = safeSubfolder(subfolder)
         if (sub == "@app" || sub.startsWith("@app/")) {
             return saveToAppPrivate(ctx, src, sub, displayName, isCancelled)
         }
+        if (tree == null && sub.startsWith(".")) {
+            val privSub = "@app/" + sub.trimStart('.')
+            return saveToAppPrivate(ctx, src, privSub, displayName, isCancelled)
+        }
         if (mime.startsWith("image/")) return saveToPictures(ctx, src, sub, displayName, mime, tree, isCancelled)
         tree?.let { return writeToTree(ctx, it, sub, displayName, mime) { out -> copy(src, out, isCancelled) } }
-        val hiddenDot = sub.startsWith(".")
-        if (!hiddenDot && location(ctx) == "movies" && mime.startsWith("video/")) {
+        if (location(ctx) == "movies" && mime.startsWith("video/")) {
             val dir = "${Environment.DIRECTORY_MOVIES}/$FOLDER" + if (sub.isNotEmpty()) "/$sub" else ""
             return Written(save(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, dir,
                 displayName, mime) { out -> copy(src, out, isCancelled) })
@@ -508,8 +580,11 @@ object Storage {
         }
     }
 
-    /** 扫描插件所有候选目录（@app/ 私有库、公开 Downloads/Movies 对应子目录及 SAF 自选目录）下的本地视频文件。 */
-    fun scanLocalVideos(ctx: Context, subfoldersJson: String): org.json.JSONArray {
+    /** 扫描插件所有候选目录：
+     *  1) 用户手动添加的自定义扫描目录（SAF OpenDocumentTree，可完整读取 .xxx 隐藏目录与文件管理器移入的视频）
+     *  2) 插件独立私有库（@app/<subpath> 及其分组子目录）
+     *  3) 公开 Downloads/Movies 对应子目录（含点号与被系统改名的 _.xxx 残留目录）及宿主 SAF 自选目录 */
+    fun scanLocalVideos(ctx: Context, pluginId: String, subfoldersJson: String): org.json.JSONArray {
         val out = org.json.JSONArray()
         val videoExts = setOf("mp4", "mkv", "webm", "mov", "ts", "m4v", "avi", "flv")
         val seen = HashSet<String>()
@@ -537,6 +612,45 @@ object Storage {
                     .put("group", group)
             )
         }
+        val r = ctx.contentResolver
+        fun scanSafTreeDir(treeUri: Uri, dirId: String, groupName: String, depth: Int, includeDotDirs: Boolean) {
+            runCatching {
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId)
+                val dCols = arrayOf(
+                    Document.COLUMN_DOCUMENT_ID,
+                    Document.COLUMN_DISPLAY_NAME,
+                    Document.COLUMN_MIME_TYPE,
+                    Document.COLUMN_SIZE,
+                    Document.COLUMN_LAST_MODIFIED,
+                )
+                r.query(childrenUri, dCols, null, null, null)?.use { c ->
+                    while (c.moveToNext()) {
+                        val cid = c.getString(0) ?: continue
+                        val cname = c.getString(1) ?: continue
+                        val cmime = c.getString(2) ?: ""
+                        val csize = c.getLong(3)
+                        val cmtime = c.getLong(4) / 1000L
+                        if (cmime == Document.MIME_TYPE_DIR) {
+                            if (depth < 2 && (includeDotDirs || !cname.startsWith("."))) {
+                                val nextGroup = if (depth == 0 && !cname.startsWith(".")) cname else groupName
+                                scanSafTreeDir(treeUri, cid, nextGroup, depth + 1, includeDotDirs)
+                            }
+                        } else {
+                            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, cid).toString()
+                            addItem(docUri, cname, csize, cmtime, groupName)
+                        }
+                    }
+                }
+            }
+        }
+        // 0. 扫描用户手动添加的所有自定义扫描目录（SAF 持久化目录，支持点号隐藏文件夹及任意移入文件）
+        for ((treeUriStr, _) in listPluginScanDirs(ctx, pluginId)) {
+            runCatching {
+                val tUri = Uri.parse(treeUriStr)
+                val rootId = DocumentsContract.getTreeDocumentId(tUri)
+                scanSafTreeDir(tUri, rootId, "", 0, includeDotDirs = true)
+            }
+        }
         // 1. 扫描 App 私有库目录（根目录 + 一级分组子目录）
         for (sub in subs.filter { it == "@app" || it.startsWith("@app/") }) {
             val root = appPrivateDir(ctx, sub)
@@ -553,10 +667,17 @@ object Storage {
                 }
             }
         }
-        // 2. 扫描 MediaStore（Downloads 与 Video 中的对应子目录，含点号隐藏目录与一级分组）
-        val extSubs = subs.filter { it != "@app" && !it.startsWith("@app/") }
+        // 2. 扫描 MediaStore（Downloads 与 Video 中的对应子目录，含原名、点号与系统曾改名的 _.xxx）
+        val extSubs = buildList {
+            for (s in subs.filter { it != "@app" && !it.startsWith("@app/") }) {
+                if (s !in this) add(s)
+                if (s.startsWith(".")) {
+                    val underscored = "_" + s
+                    if (underscored !in this) add(underscored)
+                }
+            }
+        }
         if (extSubs.isNotEmpty()) {
-            val r = ctx.contentResolver
             val cols = arrayOf(
                 MediaStore.MediaColumns._ID,
                 MediaStore.MediaColumns.DISPLAY_NAME,
@@ -592,35 +713,6 @@ object Storage {
             // 3. 若宿主配置了 SAF 自选文件夹，一并扫描对应子目录（含一级分组）
             val t = tree(ctx)
             if (t != null) {
-                fun scanDocDir(dirId: String, groupName: String, depth: Int) {
-                    runCatching {
-                        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(t, dirId)
-                        val dCols = arrayOf(
-                            Document.COLUMN_DOCUMENT_ID,
-                            Document.COLUMN_DISPLAY_NAME,
-                            Document.COLUMN_MIME_TYPE,
-                            Document.COLUMN_SIZE,
-                            Document.COLUMN_LAST_MODIFIED,
-                        )
-                        r.query(childrenUri, dCols, null, null, null)?.use { c ->
-                            while (c.moveToNext()) {
-                                val cid = c.getString(0) ?: continue
-                                val cname = c.getString(1) ?: continue
-                                val cmime = c.getString(2) ?: ""
-                                val csize = c.getLong(3)
-                                val cmtime = c.getLong(4) / 1000L
-                                if (cmime == Document.MIME_TYPE_DIR) {
-                                    if (depth == 0 && !cname.startsWith(".")) {
-                                        scanDocDir(cid, cname, 1)
-                                    }
-                                } else {
-                                    val docUri = DocumentsContract.buildDocumentUriUsingTree(t, cid).toString()
-                                    addItem(docUri, cname, csize, cmtime, groupName)
-                                }
-                            }
-                        }
-                    }
-                }
                 for (sub in extSubs) {
                     runCatching {
                         var dirId = DocumentsContract.getTreeDocumentId(t)
@@ -630,7 +722,7 @@ object Storage {
                             if (found == null) { ok = false; break }
                             dirId = found
                         }
-                        if (ok) scanDocDir(dirId, "", 0)
+                        if (ok) scanSafTreeDir(t, dirId, "", 0, includeDotDirs = false)
                     }
                 }
             }
