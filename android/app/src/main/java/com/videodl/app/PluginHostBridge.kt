@@ -475,4 +475,7 @@ object PluginHostBridge {
 
     fun export_local_file(pluginId: String, uri: String, displayName: String): String =
         Storage.exportLocalFile(app, uri, displayName).toString()
+
+    fun scan_local_videos(pluginId: String, subfoldersJson: String): String =
+        Storage.scanLocalVideos(app, subfoldersJson).toString()
 }

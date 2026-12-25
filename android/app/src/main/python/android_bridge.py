@@ -355,7 +355,8 @@ def init_plugins(native_host=None):
     try:
         from app.plugins import mobile_bridge
         data_root = os.path.join(_files_dir, 'VideoDownloader') if _files_dir else ''
-        mobile_bridge.init(data_root, native_host, platform='android')
+        hist_db = os.path.join(_files_dir, 'history.db') if _files_dir else ''
+        mobile_bridge.init(data_root, native_host, platform='android', history_db=hist_db)
         return json.dumps({'ok': True}, ensure_ascii=False)
     except Exception as e:  # noqa: BLE001
         return json.dumps({'ok': False, 'error': str(e)}, ensure_ascii=False)

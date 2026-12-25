@@ -224,6 +224,13 @@ class TaskService(_HostService):
                          required=False, default=None)
         return res if isinstance(res, dict) else {'ok': False, 'message': '当前宿主不支持导出文件'}
 
+    def scan_local_downloads(self, subfolders: list[str], *, platform: str = '') -> dict[str, Any]:
+        """扫描指定下载子目录（支持 @app/ 私有库、点号目录及普通目录），将未登记的本地视频导入宿主下载库。"""
+        clean = [str(s).strip() for s in (subfolders or ()) if isinstance(s, str) and s.strip()]
+        res = self._call('plugin_scan_local_downloads', self._owner, clean, str(platform or ''),
+                         required=False, default=None)
+        return res if isinstance(res, dict) else {'ok': False, 'found': 0, 'added': 0, 'message': '当前宿主不支持扫描本地视频'}
+
 
 class WebService(_HostService):
     def capture_site(self, url: str, *, profile: str = 'main', title: str = '',

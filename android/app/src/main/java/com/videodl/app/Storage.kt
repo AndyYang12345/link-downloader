@@ -508,6 +508,136 @@ object Storage {
         }
     }
 
+    /** 扫描插件所有候选目录（@app/ 私有库、公开 Downloads/Movies 对应子目录及 SAF 自选目录）下的本地视频文件。 */
+    fun scanLocalVideos(ctx: Context, subfoldersJson: String): org.json.JSONArray {
+        val out = org.json.JSONArray()
+        val videoExts = setOf("mp4", "mkv", "webm", "mov", "ts", "m4v", "avi", "flv")
+        val seen = HashSet<String>()
+        val subs = buildList {
+            runCatching {
+                val arr = org.json.JSONArray(subfoldersJson)
+                for (i in 0 until arr.length()) {
+                    val s = safeSubfolder(arr.optString(i))
+                    if (s.isNotEmpty() && s !in this) add(s)
+                }
+            }
+        }
+        fun addItem(uri: String, name: String, size: Long, mtime: Long, group: String) {
+            if (uri.isEmpty() || !seen.add(uri)) return
+            val ext = name.substringAfterLast('.', "").lowercase()
+            if (ext !in videoExts) return
+            val stem = name.substringBeforeLast('.').ifBlank { name }
+            out.put(
+                org.json.JSONObject()
+                    .put("uri", uri)
+                    .put("name", name)
+                    .put("title", stem)
+                    .put("size", size)
+                    .put("mtime", mtime)
+                    .put("group", group)
+            )
+        }
+        // 1. 扫描 App 私有库目录（根目录 + 一级分组子目录）
+        for (sub in subs.filter { it == "@app" || it.startsWith("@app/") }) {
+            val root = appPrivateDir(ctx, sub)
+            if (!root.isDirectory) continue
+            root.listFiles()?.forEach { f ->
+                if (f.isFile) {
+                    addItem(Uri.fromFile(f).toString(), f.name, f.length(), f.lastModified() / 1000L, "")
+                } else if (f.isDirectory && !f.name.startsWith(".")) {
+                    f.listFiles()?.forEach { child ->
+                        if (child.isFile) {
+                            addItem(Uri.fromFile(child).toString(), child.name, child.length(), child.lastModified() / 1000L, f.name)
+                        }
+                    }
+                }
+            }
+        }
+        // 2. 扫描 MediaStore（Downloads 与 Video 中的对应子目录，含点号隐藏目录与一级分组）
+        val extSubs = subs.filter { it != "@app" && !it.startsWith("@app/") }
+        if (extSubs.isNotEmpty()) {
+            val r = ctx.contentResolver
+            val cols = arrayOf(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.RELATIVE_PATH,
+            )
+            val collections = listOf(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_DOWNLOADS,
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_MOVIES,
+            )
+            for ((collection, baseDir) in collections) {
+                for (sub in extSubs) {
+                    val prefix = "$baseDir/$FOLDER/$sub"
+                    runCatching {
+                        val sel = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+                        r.query(collection, cols, sel, arrayOf("$prefix%"), "${MediaStore.MediaColumns.DATE_MODIFIED} DESC")?.use { c ->
+                            while (c.moveToNext()) {
+                                val id = c.getLong(0)
+                                val name = c.getString(1) ?: continue
+                                val size = c.getLong(2)
+                                val mtime = c.getLong(3)
+                                val rel = (c.getString(4) ?: "").trimEnd('/')
+                                val tail = rel.removePrefix(prefix).trim('/')
+                                val grp = tail.substringBefore('/', "")
+                                val u = Uri.withAppendedPath(collection, id.toString()).toString()
+                                addItem(u, name, size, mtime, grp)
+                            }
+                        }
+                    }
+                }
+            }
+            // 3. 若宿主配置了 SAF 自选文件夹，一并扫描对应子目录（含一级分组）
+            val t = tree(ctx)
+            if (t != null) {
+                fun scanDocDir(dirId: String, groupName: String, depth: Int) {
+                    runCatching {
+                        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(t, dirId)
+                        val dCols = arrayOf(
+                            Document.COLUMN_DOCUMENT_ID,
+                            Document.COLUMN_DISPLAY_NAME,
+                            Document.COLUMN_MIME_TYPE,
+                            Document.COLUMN_SIZE,
+                            Document.COLUMN_LAST_MODIFIED,
+                        )
+                        r.query(childrenUri, dCols, null, null, null)?.use { c ->
+                            while (c.moveToNext()) {
+                                val cid = c.getString(0) ?: continue
+                                val cname = c.getString(1) ?: continue
+                                val cmime = c.getString(2) ?: ""
+                                val csize = c.getLong(3)
+                                val cmtime = c.getLong(4) / 1000L
+                                if (cmime == Document.MIME_TYPE_DIR) {
+                                    if (depth == 0 && !cname.startsWith(".")) {
+                                        scanDocDir(cid, cname, 1)
+                                    }
+                                } else {
+                                    val docUri = DocumentsContract.buildDocumentUriUsingTree(t, cid).toString()
+                                    addItem(docUri, cname, csize, cmtime, groupName)
+                                }
+                            }
+                        }
+                    }
+                }
+                for (sub in extSubs) {
+                    runCatching {
+                        var dirId = DocumentsContract.getTreeDocumentId(t)
+                        var ok = true
+                        for (part in sub.split('/').filter { it.isNotEmpty() }) {
+                            val found = findChild(r, t, dirId, part)?.takeIf { it.second == Document.MIME_TYPE_DIR }?.first
+                            if (found == null) { ok = false; break }
+                            dirId = found
+                        }
+                        if (ok) scanDocDir(dirId, "", 0)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     /** 检查已保存的文件（file:// 或 content://）是否仍然可读存在。 */
     fun uriExists(ctx: Context, raw: String): Boolean {
         val s = raw.trim()

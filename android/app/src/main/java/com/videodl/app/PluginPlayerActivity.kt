@@ -67,6 +67,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -104,6 +106,7 @@ data class PluginQueueEntry(
     val watchUrl: String,
     val localUri: String = "",
     val quality: String = "",
+    val resumePos: Double = 0.0,
 )
 
 /**
@@ -128,6 +131,7 @@ class PluginPlayerActivity : ComponentActivity() {
             queueJson: String = "[]",
             queueIndex: Int = 0,
             queueMode: String = "sequential",
+            autoPlay: Boolean = true,
         ): Intent = Intent(ctx, PluginPlayerActivity::class.java)
             .putExtra("plugin_id", pluginId)
             .putExtra("source_key", sourceKey)
@@ -140,6 +144,7 @@ class PluginPlayerActivity : ComponentActivity() {
             .putExtra("queue_json", queueJson)
             .putExtra("queue_index", queueIndex)
             .putExtra("queue_mode", queueMode)
+            .putExtra("auto_play", autoPlay)
     }
 
     private var pluginId = ""
@@ -178,6 +183,7 @@ class PluginPlayerActivity : ComponentActivity() {
         val initialQueue = parseQueue(intent.getStringExtra("queue_json").orEmpty())
         val initialQueueIdx = intent.getIntExtra("queue_index", 0)
         val initialQueueMode = intent.getStringExtra("queue_mode").orEmpty().ifBlank { "sequential" }
+        val initialAutoPlay = intent.getBooleanExtra("auto_play", true)
 
         setContent {
             PlayerScreen(
@@ -190,6 +196,7 @@ class PluginPlayerActivity : ComponentActivity() {
                 initialQueue = initialQueue,
                 initialQueueIdx = initialQueueIdx,
                 initialQueueMode = initialQueueMode,
+                initialAutoPlay = initialAutoPlay,
             )
         }
     }
@@ -246,6 +253,7 @@ class PluginPlayerActivity : ComponentActivity() {
                         watchUrl = o.optString("watch_url"),
                         localUri = o.optString("local_uri"),
                         quality = o.optString("quality"),
+                        resumePos = o.optDouble("resume_pos", 0.0),
                     )
                 )
             }
@@ -330,6 +338,7 @@ class PluginPlayerActivity : ComponentActivity() {
         initialQueue: List<PluginQueueEntry>,
         initialQueueIdx: Int,
         initialQueueMode: String,
+        initialAutoPlay: Boolean,
     ) {
         val scope = rememberCoroutineScope()
         var mediaId by remember { mutableStateOf(initialId) }
@@ -342,12 +351,13 @@ class PluginPlayerActivity : ComponentActivity() {
         var queueIndex by remember { mutableIntStateOf(initialQueueIdx) }
         var queueMode by remember { mutableStateOf(initialQueueMode) }
 
-        var started by remember { mutableStateOf(false) }
+        var started by remember { mutableStateOf(initialAutoPlay) }
         var playing by remember { mutableStateOf(false) }
         var buffering by remember { mutableStateOf(false) }
         var errorMsg by remember { mutableStateOf("") }
         var showControls by remember { mutableStateOf(true) }
         var isLandscape by remember { mutableStateOf(false) }
+        var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
         var speed by remember { mutableFloatStateOf(1.0f) }
         var posMs by remember { mutableLongStateOf((initialResume * 1000).toLong().coerceAtLeast(0L)) }
         var durMs by remember { mutableLongStateOf(0L) }
@@ -359,17 +369,28 @@ class PluginPlayerActivity : ComponentActivity() {
         var locked by remember { mutableStateOf(false) }
         var boostActive by remember { mutableStateOf(false) }
         var hudText by remember { mutableStateOf("") }
+        var hudRatio by remember { mutableFloatStateOf(-1f) }
         var hudSeq by remember { mutableIntStateOf(0) }
+        var resumeBannerMs by remember { mutableLongStateOf(if (initialResume >= 3.0) (initialResume * 1000).toLong() else 0L) }
         var boxSize by remember { mutableStateOf(IntSize.Zero) }
         val audioMgr = remember { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
 
-        fun flashHud(text: String) {
+        fun flashHud(text: String, ratio: Float = -1f) {
             hudText = text
+            hudRatio = ratio
             hudSeq++
         }
 
         val player = remember {
-            ExoPlayer.Builder(this@PluginPlayerActivity).build().also { exoPlayer = it }
+            val attrs = AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build()
+            ExoPlayer.Builder(this@PluginPlayerActivity)
+                .setAudioAttributes(attrs, true)
+                .setHandleAudioBecomingNoisy(true)
+                .build()
+                .also { exoPlayer = it }
         }
 
         fun loadStream(stream: PluginStreamItem, startMs: Long, autoPlay: Boolean) {
@@ -404,8 +425,10 @@ class PluginPlayerActivity : ComponentActivity() {
                 currentWatchUrl = watchUrl
                 streams = listOf(localStream)
                 streamIndex = 0
-                posMs = 0L
-                loadStream(localStream, 0L, autoPlay = true)
+                val startMs = if (entry.resumePos >= 3.0) (entry.resumePos * 1000).toLong() else 0L
+                posMs = startMs
+                resumeBannerMs = startMs
+                loadStream(localStream, startMs, autoPlay = true)
                 return
             }
             buffering = true
@@ -478,7 +501,7 @@ class PluginPlayerActivity : ComponentActivity() {
             }
             player.addListener(listener)
             if (streams.isNotEmpty()) {
-                loadStream(streams[0], posMs, autoPlay = false)
+                loadStream(streams[0], posMs, autoPlay = initialAutoPlay)
             }
             onDispose {
                 saveProgressAsync(
@@ -520,6 +543,15 @@ class PluginPlayerActivity : ComponentActivity() {
             if (hudText.isNotEmpty()) {
                 delay(1200)
                 hudText = ""
+                hudRatio = -1f
+            }
+        }
+
+        // 续播提示 5 秒后自动收起
+        LaunchedEffect(resumeBannerMs) {
+            if (resumeBannerMs > 0L) {
+                delay(5000)
+                resumeBannerMs = 0L
             }
         }
 
@@ -566,18 +598,27 @@ class PluginPlayerActivity : ComponentActivity() {
                                     val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
                                     player.seekTo(target)
                                     posMs = target
-                                    flashHud("快退 10 秒 · ${fmtClock(target)}")
+                                    val ratio = if (safeDur > 1L) (target.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f) else -1f
+                                    flashHud("⏪ 快退 10 秒 · ${fmtClock(target)}", ratio)
                                 }
                                 offset.x > w * 0.70f -> {
                                     val target = (player.currentPosition + 10_000L).coerceAtMost(safeDur)
                                     player.seekTo(target)
                                     posMs = target
-                                    flashHud("快进 10 秒 · ${fmtClock(target)}")
+                                    val ratio = if (safeDur > 1L) (target.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f) else -1f
+                                    flashHud("⏩ 快进 10 秒 · ${fmtClock(target)}", ratio)
                                 }
                                 else -> {
-                                    isLandscape = !isLandscape
-                                    applyFullscreen(isLandscape)
-                                    showControls = true
+                                    if (player.isPlaying) {
+                                        player.pause()
+                                        showControls = true
+                                        flashHud("已暂停")
+                                    } else {
+                                        player.playWhenReady = true
+                                        player.play()
+                                        started = true
+                                        flashHud("继续播放")
+                                    }
                                 }
                             }
                         },
@@ -642,7 +683,7 @@ class PluginPlayerActivity : ComponentActivity() {
                                         seeking = true
                                         seekDraft = (target.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
                                         val sign = if (deltaMs >= 0) "+" else "-"
-                                        flashHud("${fmtClock(target)} / ${fmtClock(dur)} ($sign${fmtClock(abs(deltaMs))})")
+                                        flashHud("${fmtClock(target)} / ${fmtClock(dur)} ($sign${fmtClock(abs(deltaMs))})", seekDraft)
                                     }
                                 }
                                 "brightness" -> {
@@ -650,13 +691,13 @@ class PluginPlayerActivity : ComponentActivity() {
                                     val lp = window.attributes
                                     lp.screenBrightness = nb
                                     window.attributes = lp
-                                    flashHud("亮度 ${(nb * 100f).roundToInt()}%")
+                                    flashHud("亮度 ${(nb * 100f).roundToInt()}%", nb)
                                 }
                                 "volume" -> {
                                     val maxVol = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
                                     val nv = (startVol - accumY / (h * 0.75f)).coerceIn(0f, 1f)
                                     audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, (nv * maxVol).roundToInt(), 0)
-                                    flashHud("音量 ${(nv * 100f).roundToInt()}%")
+                                    flashHud("音量 ${(nv * 100f).roundToInt()}%", nv)
                                 }
                             }
                         },
@@ -669,31 +710,74 @@ class PluginPlayerActivity : ComponentActivity() {
                     PlayerView(ctx).apply {
                         this.player = player
                         useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        this.resizeMode = resizeMode
                         layoutParams = ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT,
                         )
                     }
                 },
+                update = { view ->
+                    if (view.resizeMode != resizeMode) view.resizeMode = resizeMode
+                },
             )
 
-            // 居中经典播放三角（未开始播放或已暂停时显示）
-            if (!locked && (!started || !playing) && !buffering && errorMsg.isEmpty()) {
-                Box(
-                    Modifier
-                        .align(Alignment.Center)
-                        .size(72.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.55f))
-                        .clickable {
-                            player.playWhenReady = true
-                            player.play()
-                            started = true
-                        },
-                    contentAlignment = Alignment.Center,
+            // 居中播放控制群（暂停时或显示控制层时出现：-10s / 播放暂停 / +10s）
+            if (!locked && (showControls || !started || !playing) && !buffering && errorMsg.isEmpty() && hudText.isEmpty()) {
+                Row(
+                    Modifier.align(Alignment.Center),
+                    horizontalArrangement = Arrangement.spacedBy(26.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    LIcon(LineIcons.Play, Color.White, 34.dp)
+                    Box(
+                        Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.48f))
+                            .clickable {
+                                val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
+                                player.seekTo(target)
+                                posMs = target
+                                flashHud("⏪ -10s")
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("-10s", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Box(
+                        Modifier
+                            .size(66.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.58f))
+                            .clickable {
+                                if (player.isPlaying) {
+                                    player.pause()
+                                } else {
+                                    player.playWhenReady = true
+                                    player.play()
+                                    started = true
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        LIcon(if (playing) LineIcons.Pause else LineIcons.Play, Color.White, 32.dp)
+                    }
+                    Box(
+                        Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.48f))
+                            .clickable {
+                                val safeDur = player.duration.coerceAtLeast(1L)
+                                val target = (player.currentPosition + 10_000L).coerceAtMost(safeDur)
+                                player.seekTo(target)
+                                posMs = target
+                                flashHud("⏩ +10s")
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("+10s", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
 
@@ -719,16 +803,64 @@ class PluginPlayerActivity : ComponentActivity() {
                 }
             }
 
-            // 手势反馈中心浮窗（快进退 / 亮度 / 音量）
+            // 手势反馈中心浮窗（快进退 / 亮度 / 音量，带可视化进度条）
             if (hudText.isNotEmpty()) {
-                Box(
+                Column(
                     Modifier
                         .align(Alignment.Center)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black.copy(alpha = 0.74f))
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.Black.copy(alpha = 0.78f))
+                        .padding(horizontal = 18.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(hudText, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    if (hudRatio >= 0f) {
+                        Spacer(Modifier.height(8.dp))
+                        Box(
+                            Modifier
+                                .width(140.dp)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.25f)),
+                        ) {
+                            Box(
+                                Modifier
+                                    .fillMaxHeight()
+                                    .fillMaxWidth(hudRatio.coerceIn(0f, 1f))
+                                    .clip(CircleShape)
+                                    .background(Color(0xFFD97757)),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 续播提示浮条（可一键重头播放）
+            if (resumeBannerMs > 0L && !locked) {
+                Row(
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .systemBarsPadding()
+                        .padding(start = 14.dp, bottom = 104.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color.Black.copy(alpha = 0.78f))
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("已续播至 ${fmtClock(resumeBannerMs)}", color = Color.White, fontSize = 12.sp)
+                    Text(
+                        "从头播放",
+                        color = Color(0xFFFCA5A5),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable {
+                            player.seekTo(0L)
+                            posMs = 0L
+                            resumeBannerMs = 0L
+                            flashHud("已从头播放")
+                        },
+                    )
                 }
             }
 
@@ -904,25 +1036,18 @@ class PluginPlayerActivity : ComponentActivity() {
                                 },
                                 tint = Color.White,
                             )
-                            Text(
-                                "-10s",
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable { player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L)) }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                            )
-                            Text(
-                                "+10s",
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable { player.seekTo((player.currentPosition + 10_000L).coerceAtMost(safeDur)) }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                            )
                             if (queue.size > 1) {
+                                Text(
+                                    "上一集",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            loadQueueItem((queueIndex - 1 + queue.size) % queue.size)
+                                        }
+                                        .padding(horizontal = 7.dp, vertical = 6.dp),
+                                )
                                 Text(
                                     "下一集",
                                     color = Color.White,
@@ -937,7 +1062,7 @@ class PluginPlayerActivity : ComponentActivity() {
                                             }
                                             loadQueueItem(nextIdx)
                                         }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        .padding(horizontal = 7.dp, vertical = 6.dp),
                                 )
                                 Text(
                                     "选集",
@@ -946,7 +1071,7 @@ class PluginPlayerActivity : ComponentActivity() {
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
                                         .clickable { showQueueDrawer = true }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        .padding(horizontal = 7.dp, vertical = 6.dp),
                                 )
                                 Text(
                                     if (queueMode == "shuffle") "随机" else "顺序",
@@ -956,13 +1081,41 @@ class PluginPlayerActivity : ComponentActivity() {
                                         .clip(RoundedCornerShape(8.dp))
                                         .clickable {
                                             queueMode = if (queueMode == "shuffle") "sequential" else "shuffle"
+                                            flashHud(if (queueMode == "shuffle") "已切换为随机连播" else "已切换为顺序连播")
                                         }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        .padding(horizontal = 7.dp, vertical = 6.dp),
                                 )
                             }
                         }
 
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            val resizeLabel = when (resizeMode) {
+                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "铺满"
+                                AspectRatioFrameLayout.RESIZE_MODE_FILL -> "拉伸"
+                                else -> "适应"
+                            }
+                            Text(
+                                resizeLabel,
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.White.copy(alpha = 0.16f))
+                                    .clickable {
+                                        resizeMode = when (resizeMode) {
+                                            AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                        }
+                                        val nextLbl = when (resizeMode) {
+                                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "画面：铺满裁剪"
+                                            AspectRatioFrameLayout.RESIZE_MODE_FILL -> "画面：全屏拉伸"
+                                            else -> "画面：原始适应"
+                                        }
+                                        flashHud(nextLbl)
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            )
                             Box {
                                 Text(
                                     "${speed}x",

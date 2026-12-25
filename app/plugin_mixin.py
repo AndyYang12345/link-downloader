@@ -495,3 +495,55 @@ class PluginHostMixin:
 
     def plugin_export_local(self, plugin_id, path_or_uri, display_name=''):
         return {'ok': True, 'uri': str(path_or_uri or ''), 'message': '桌面版文件已位于本地下载目录'}
+
+    def plugin_scan_local_downloads(self, plugin_id, subfolders, platform=''):
+        import hashlib
+        hist = getattr(self, 'history', None)
+        if hist is None:
+            return {'ok': False, 'found': 0, 'added': 0, 'message': '历史记录不可用'}
+        video_exts = {'.mp4', '.mkv', '.webm', '.mov', '.ts', '.m4v', '.avi', '.flv'}
+        existing = hist.recent(limit=2000, kind='video')
+        known_paths = {os.path.abspath(str(r.get('filepath') or '')) for r in existing if r.get('filepath')}
+        found = 0
+        added = 0
+        seen_dirs: set[str] = set()
+        for raw_sub in (subfolders or ()):
+            root = self._resolve_local_root(raw_sub)
+            abs_root = os.path.abspath(root)
+            if abs_root in seen_dirs or not os.path.isdir(abs_root):
+                continue
+            seen_dirs.add(abs_root)
+            dirs_to_scan = [abs_root]
+            try:
+                for entry in os.scandir(abs_root):
+                    if entry.is_dir() and not entry.name.startswith('.'):
+                        dirs_to_scan.append(entry.path)
+            except OSError:
+                pass
+            for d in dirs_to_scan:
+                try:
+                    entries = list(os.scandir(d))
+                except OSError:
+                    continue
+                for f in entries:
+                    if not f.is_file():
+                        continue
+                    stem, ext = os.path.splitext(f.name)
+                    if ext.lower() not in video_exts:
+                        continue
+                    fp = os.path.abspath(f.path)
+                    found += 1
+                    if fp in known_paths:
+                        continue
+                    try:
+                        sz = int(f.stat().st_size)
+                    except OSError:
+                        sz = 0
+                    vkey = 'local:' + hashlib.sha1(fp.encode('utf-8', errors='ignore')).hexdigest()[:16]
+                    hist.add_record(vkey, stem or f.name, str(platform or ''), '', '', '本地', fp, sz)
+                    known_paths.add(fp)
+                    added += 1
+        msg = f'扫描完成：发现 {found} 个本地视频，新导入 {added} 条' if added else (
+            f'扫描完成：共 {found} 个本地视频，均已在库中' if found else '未在插件下载目录中发现新的本地视频'
+        )
+        return {'ok': True, 'found': found, 'added': added, 'message': msg}

@@ -1,7 +1,12 @@
 package com.videodl.app
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
 import android.util.LruCache
+import java.io.File
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -101,6 +106,7 @@ private data class MediaCardItem(
     val downloaded: Boolean = false,
     val exists: Boolean = true,
     val group: String = "",
+    val resumePos: Double = 0.0,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -111,6 +117,7 @@ private data class MediaCardItem(
         .put("watch_url", watchUrl)
         .put("local_uri", localUri)
         .put("quality", localQuality)
+        .put("resume_pos", resumePos)
 }
 
 private data class LocalGroupItem(val name: String, val count: Int, val size: Long)
@@ -158,6 +165,7 @@ private fun parseCard(o: JSONObject): MediaCardItem {
         downloaded = o.optBoolean("downloaded", localUri.isNotEmpty()),
         exists = o.optBoolean("exists", if (recId > 0L) localUri.isNotEmpty() else true),
         group = o.optString("group"),
+        resumePos = o.optDouble("resume_pos", 0.0),
     )
 }
 
@@ -224,6 +232,9 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
     val scope = rememberCoroutineScope()
 
     var tab by remember { mutableStateOf("home") }
+    var librarySubTab by remember { mutableStateOf("favorites") } // favorites / watchlist / history
+    var scanningLocal by remember { mutableStateOf(false) }
+    var showFavMoreMenu by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf("") }
     var needVerify by remember { mutableStateOf(false) }
@@ -586,10 +597,11 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 cover = startCard.cover,
                 watchUrl = startCard.watchUrl,
                 streamsJson = streamsArr.toString(),
-                resumePos = 0.0,
+                resumePos = startCard.resumePos,
                 queueJson = qArr.toString(),
                 queueIndex = qIdx,
                 queueMode = mode,
+                autoPlay = true,
             )
         )
     }
@@ -710,7 +722,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 },
             ) {
                 if (detailId == null && !needAgeConfirm) {
-                    if (tab in setOf("home", "search", "downloads", "watchlist", "favorites", "history")) {
+                    if (tab in setOf("home", "search", "downloads", "library")) {
                         TextButton(onClick = {
                             multiSelect = !multiSelect
                             if (!multiSelect) selectedMap.clear()
@@ -784,6 +796,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                     watchUrl = d.optString("watch_url"),
                                     streamsJson = streamsArr.toString(),
                                     resumePos = d.optDouble("resume_pos", 0.0),
+                                    autoPlay = true,
                                 )
                             )
                         }
@@ -821,56 +834,9 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                     onOpenRelated = { relId -> openDetail(relId) },
                 )
             } else {
-            // 顶部分页胶囊栏
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                val activeTaskCount = downloadTasks.count { it.isActive }
-                val dlLabel = when {
-                    activeTaskCount > 0 -> "下载($activeTaskCount)"
-                    downloadedItems.isNotEmpty() -> "下载(${downloadedItems.size})"
-                    else -> "下载"
-                }
-                val tabs = listOf(
-                    "home" to "首页",
-                    "search" to "搜索",
-                    "downloads" to dlLabel,
-                    "watchlist" to "列表(${watchlist.size})",
-                    "favorites" to "收藏夹",
-                    "history" to "历史",
-                    "manage" to "管理",
-                )
-                tabs.forEach { (key, label) ->
-                    val active = tab == key
-                    Text(
-                        label,
-                        fontSize = 13.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (active) P.onPrimary else P.text2,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(if (active) P.primary else P.chip)
-                            .clickable {
-                                tab = key
-                                multiSelect = false
-                                selectedMap.clear()
-                                if (key == "home" && homeSections.isEmpty() && verified) loadHome()
-                                if (key == "search" && searchItems.isEmpty() && verified) loadSearch(1)
-                                if (key == "downloads") { loadDownloads(); loadLibrary() }
-                                if (key in setOf("watchlist", "favorites", "history", "manage")) {
-                                    loadLibrary()
-                                    if (key == "favorites") loadDownloads()
-                                }
-                            }
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                    )
-                }
-            }
-
+            // 主内容区域（底部固定 5 标签导航栏，所有功能一屏直达、无需左右滑动）
+            val activeTabKey = if (tab == "library") librarySubTab else tab
+            Box(Modifier.weight(1f).fillMaxWidth()) {
             // 需要验证引导卡片 / 主内容区
             if (needVerify && tab in setOf("home", "search")) {
                 Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
@@ -889,7 +855,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 }
             } else {
             // 主内容区
-            val contentBottomPad = if (multiSelect) 96.dp else 20.dp
+            val contentBottomPad = if (multiSelect) 112.dp else 16.dp
             when (tab) {
                 "home" -> {
                     if (loading && homeSections.isEmpty()) {
@@ -1072,50 +1038,98 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         else -> downloadedItems.filter { it.group == activeDlGroup }
                     }
                     val playableLocal = filteredDownloads.filter { it.exists && it.localUri.isNotEmpty() }
+                    val knownUris = downloadedItems.map { it.localUri }.filter { it.isNotEmpty() }.toSet()
+                    val knownUrls = downloadedItems.map { it.watchUrl }.filter { it.isNotEmpty() }.toSet()
+                    val shownTasks = downloadTasks.filter { t ->
+                        t.status != "done" || (t.savedUri.isNotEmpty() && t.savedUri !in knownUris && t.url !in knownUrls)
+                    }
                     LazyColumn(
                         Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = contentBottomPad),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         item(key = "dl-bar") {
-                            Row(
-                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                PrimaryButton("▶ 顺序播本地", enabled = playableLocal.isNotEmpty()) {
-                                    playLocalCards(playableLocal[0], playableLocal, "sequential")
-                                }
-                                OutlineButton("随机播本地") {
-                                    if (playableLocal.isEmpty()) vm.toast("当前分组没有可播放的本地视频")
-                                    else {
-                                        val shuffled = playableLocal.shuffled()
-                                        playLocalCards(shuffled[0], shuffled, "shuffle")
+                            CardBox {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    PrimaryButton(
+                                        "顺序播放 (${playableLocal.size})",
+                                        icon = LineIcons.Play,
+                                        enabled = playableLocal.isNotEmpty(),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        playLocalCards(playableLocal[0], playableLocal, "sequential")
+                                    }
+                                    OutlineButton(
+                                        "随机播放",
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        if (playableLocal.isEmpty()) vm.toast("当前分组没有可播放的本地视频")
+                                        else {
+                                            val shuffled = playableLocal.shuffled()
+                                            playLocalCards(shuffled[0], shuffled, "shuffle")
+                                        }
                                     }
                                 }
-                                OutlineButton("刷新") { loadDownloads() }
-                                OutlineButton(
-                                    if (missingDownloadsCount > 0) "清理失效($missingDownloadsCount)" else "清理失效",
-                                    color = if (missingDownloadsCount > 0) P.err else P.text2,
+                                Spacer(Modifier.height(8.dp))
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    callApi("download_action", JSONObject().put("action", "purge_missing").put("payload", JSONObject())) { r ->
-                                        if (r.optBoolean("ok")) {
-                                            val n = r.optJSONObject("data")?.optInt("purged", 0) ?: 0
-                                            vm.toast(if (n > 0) "已清理 $n 条失效下载记录" else "所有本地文件均有效，无需清理")
-                                            loadDownloads()
-                                            loadLibrary()
-                                        } else {
-                                            vm.toast(r.optString("error", "清理失败"))
+                                    CompactToolChip(
+                                        label = if (scanningLocal) "扫描中…" else "扫描本地",
+                                        icon = LineIcons.Search,
+                                        tint = P.accent,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        if (!scanningLocal) {
+                                            scanningLocal = true
+                                            callApi("download_action", JSONObject().put("action", "scan_local").put("payload", JSONObject())) { r ->
+                                                scanningLocal = false
+                                                val d = r.optJSONObject("data")
+                                                val msg = d?.optString("message").orEmpty()
+                                                vm.toast(if (r.optBoolean("ok")) msg.ifBlank { "扫描完成" } else r.optString("error", "扫描失败"))
+                                                loadDownloads()
+                                                loadLibrary()
+                                            }
+                                        }
+                                    }
+                                    CompactToolChip(
+                                        label = "新建分组",
+                                        icon = LineIcons.FolderPlus,
+                                        tint = P.text,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        newGroupName = ""
+                                        showCreateGroup = true
+                                    }
+                                    CompactToolChip(
+                                        label = if (missingDownloadsCount > 0) "清理失效($missingDownloadsCount)" else "清理失效",
+                                        icon = LineIcons.Trash,
+                                        tint = if (missingDownloadsCount > 0) P.err else P.text2,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        callApi("download_action", JSONObject().put("action", "purge_missing").put("payload", JSONObject())) { r ->
+                                            if (r.optBoolean("ok")) {
+                                                val n = r.optJSONObject("data")?.optInt("purged", 0) ?: 0
+                                                vm.toast(if (n > 0) "已清理 $n 条失效下载记录" else "所有本地文件均有效，无需清理")
+                                                loadDownloads()
+                                                loadLibrary()
+                                            } else {
+                                                vm.toast(r.optString("error", "清理失败"))
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                         item(key = "dl-groups") {
-                            Row(
-                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            FlowRow(
+                                Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 FilterChipTag("全部(${downloadedItems.size})", activeDlGroup == "") { activeDlGroup = "" }
                                 val rootCnt = downloadedItems.count { it.group.isEmpty() }
@@ -1123,16 +1137,6 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                 localGroups.forEach { g ->
                                     FilterChipTag("${g.name}(${g.count})", activeDlGroup == g.name) { activeDlGroup = g.name }
                                 }
-                                Text(
-                                    "+ 新建分组",
-                                    fontSize = 12.sp,
-                                    color = P.accent,
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .border(1.dp, P.accent, CircleShape)
-                                        .clickable { newGroupName = ""; showCreateGroup = true }
-                                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                                )
                                 if (activeDlGroup.isNotEmpty() && activeDlGroup != "__root__") {
                                     Text(
                                         "重命名",
@@ -1163,33 +1167,50 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                 }
                             }
                         }
-                        if (downloadTasks.isNotEmpty()) {
+                        if (shownTasks.isNotEmpty()) {
                             item(key = "dl-queue-head") {
-                                Text("下载队列（${downloadTasks.size}）", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                                Text("下载队列（${shownTasks.size}）", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = P.text)
                             }
-                            items(downloadTasks, key = { "task-${it.id}" }) { t ->
+                            items(shownTasks, key = { "task-${it.id}" }) { t ->
                                 CardBox {
-                                    Text(t.title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = P.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    Spacer(Modifier.height(4.dp))
-                                    val statusLabel = when (t.status) {
-                                        "queued" -> "排队中"
-                                        "running" -> "下载中 ${(t.progress * 100).toInt()}%"
-                                        "merging", "converting", "saving", "finishing" -> t.stage.ifBlank { "处理保存中" }
-                                        "paused" -> "已暂停"
-                                        "done" -> "已完成"
-                                        "failed" -> "失败：${t.error.ifBlank { "下载出错" }}"
-                                        "cancelled" -> "已取消"
-                                        else -> t.status
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .width(96.dp)
+                                                .aspectRatio(16f / 10f)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(P.subtle),
+                                        ) {
+                                            PluginThumb(source.pluginId, source.key, "", Modifier.fillMaxSize(), localUri = t.savedUri)
+                                        }
+                                        Column(Modifier.weight(1f)) {
+                                            Text(t.title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = P.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                            Spacer(Modifier.height(4.dp))
+                                            val statusLabel = when (t.status) {
+                                                "queued" -> "排队中"
+                                                "running" -> "下载中 ${(t.progress * 100).toInt()}%"
+                                                "merging", "converting", "saving", "finishing" -> t.stage.ifBlank { "处理保存中" }
+                                                "paused" -> "已暂停"
+                                                "done" -> "已完成"
+                                                "failed" -> "失败：${t.error.ifBlank { "下载出错" }}"
+                                                "cancelled" -> "已取消"
+                                                else -> t.status
+                                            }
+                                            val speedTxt = if (t.speed > 0 && t.status == "running") " · ${fmtBytesShort(t.speed)}/s" else ""
+                                            val sizeTxt = if (t.total > 0) " · ${fmtBytesShort(t.done)}/${fmtBytesShort(t.total)}" else ""
+                                            Text(
+                                                "${t.quality.ifBlank { "视频" }} · $statusLabel$speedTxt$sizeTxt",
+                                                fontSize = 12.sp,
+                                                color = if (t.status == "failed") P.err else P.text3,
+                                            )
+                                        }
                                     }
-                                    val speedTxt = if (t.speed > 0 && t.status == "running") " · ${fmtBytesShort(t.speed)}/s" else ""
-                                    val sizeTxt = if (t.total > 0) " · ${fmtBytesShort(t.done)}/${fmtBytesShort(t.total)}" else ""
-                                    Text(
-                                        "${t.quality.ifBlank { "视频" }} · $statusLabel$speedTxt$sizeTxt",
-                                        fontSize = 12.sp,
-                                        color = if (t.status == "failed") P.err else P.text3,
-                                    )
                                     if (t.isActive || t.status == "paused") {
-                                        Spacer(Modifier.height(6.dp))
+                                        Spacer(Modifier.height(8.dp))
                                         LinearProgressIndicator(
                                             progress = { t.progress.coerceIn(0f, 1f) },
                                             modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
@@ -1253,12 +1274,13 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         }
                         if (filteredDownloads.isEmpty()) {
                             item(key = "dl-local-empty") {
-                                Box(Modifier.fillMaxWidth().padding(vertical = 28.dp), contentAlignment = Alignment.Center) {
+                                CardBox {
                                     Text(
-                                        if (activeDlGroup.isEmpty()) "暂无已下载视频；批量下载后将直接显示在这里，支持离线本地播放、分组移动与删除文件。"
-                                        else "当前分组下还没有视频；长按已下载视频即可通过底部「移至分组」整理进来。",
+                                        if (activeDlGroup.isEmpty()) "暂无已登记的本地视频。若之前已在旧版本或其他目录下载过视频，请点上方「扫描本地」自动导入。"
+                                        else "当前分组下还没有视频；点击任意视频卡片右下角「⋮」或长按多选即可移入该分组。",
                                         fontSize = 13.sp,
                                         color = P.text3,
+                                        lineHeight = 19.sp,
                                     )
                                 }
                             }
@@ -1273,185 +1295,301 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                     onCardClick = { c ->
                                         if (multiSelect) toggleSelect(selectedMap, c)
                                         else if (!c.exists || c.localUri.isEmpty()) {
-                                            vm.toast("该视频本地文件已丢失或被移动，可点顶部「清理失效」清除无效记录")
+                                            vm.toast("该视频本地文件已丢失或被移动，可点上方「清理失效」清除无效记录")
                                         } else {
                                             playLocalCards(c, playableLocal, "sequential")
                                         }
                                     },
                                     onCardLongClick = { multiSelect = true; selectedMap[it.id] = it },
+                                    cardMenuBuilder = { c, dismiss ->
+                                        if (c.exists && c.localUri.isNotEmpty()) {
+                                            DropdownMenuItem(
+                                                text = { Text("立即本地播放") },
+                                                onClick = { dismiss(); playLocalCards(c, playableLocal, "sequential") },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("移至本地分组…") },
+                                                onClick = { dismiss(); moveDownloadTargets = listOf(c) },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("加入收藏夹…") },
+                                                onClick = { dismiss(); favPickerItems = listOf(c) },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("外部播放器打开") },
+                                                onClick = { dismiss(); Storage.openExternal(ctx, c.localUri, "video/*") },
+                                            )
+                                            if (c.localUri.startsWith("file://")) {
+                                                DropdownMenuItem(
+                                                    text = { Text("导出到系统下载") },
+                                                    onClick = {
+                                                        dismiss()
+                                                        callApi(
+                                                            "download_action",
+                                                            JSONObject().put("action", "export_local").put(
+                                                                "payload",
+                                                                JSONObject().put("uri", c.localUri).put("name", c.title),
+                                                            ),
+                                                        ) { r ->
+                                                            val msg = r.optJSONObject("data")?.optString("message").orEmpty()
+                                                            vm.toast(if (r.optBoolean("ok")) msg.ifBlank { "已导出到下载目录" } else r.optString("error", "导出失败"))
+                                                        }
+                                                    },
+                                                )
+                                            }
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text("删除记录 / 文件", color = P.err) },
+                                            onClick = {
+                                                dismiss()
+                                                deleteWithFile = true
+                                                deleteDownloadTarget = listOf(c)
+                                            },
+                                        )
+                                    },
                                 )
                             }
                         }
                     }
                 }
 
-                "watchlist" -> {
+                "library" -> {
                     Column(Modifier.fillMaxSize()) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            PrimaryButton("▶ 顺序播放", enabled = watchlist.isNotEmpty()) { playList("watchlist", "sequential") }
-                            OutlineButton("随机播放") { playList("watchlist", "shuffle") }
-                            Spacer(Modifier.weight(1f))
-                            if (watchlist.isNotEmpty()) {
-                                TextButton(onClick = {
-                                    callApi("library_action", JSONObject().put("action", "watchlist_clear").put("payload", JSONObject())) { r ->
-                                        if (r.optBoolean("ok")) r.optJSONObject("data")?.let(::applyLibrary)
-                                    }
-                                }) { Text("清空", color = P.err, fontSize = 13.sp) }
-                            }
-                        }
-                        LibraryGrid(
-                            items = watchlist,
-                            emptyText = "观看列表为空，可在详情页或长按多选添加视频。",
-                            pluginId = source.pluginId,
-                            sourceKey = source.key,
-                            multiSelect = multiSelect,
-                            selectedMap = selectedMap,
-                            bottomPad = contentBottomPad,
-                            onOpen = { openDetail(it.id, queueOverride = watchlist, queueMode = "sequential") },
-                            onLongPress = { multiSelect = true; selectedMap[it.id] = it },
-                        )
-                    }
-                }
-
-                "favorites" -> {
-                    val activeFav = favorites.firstOrNull { it.id == activeFavId } ?: favorites.firstOrNull()
-                    Column(Modifier.fillMaxSize()) {
+                        // 等宽三段式切换（收藏夹 / 列表 / 历史，一屏直达、无需滑动）
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 14.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(P.chip)
+                                .padding(3.dp),
                         ) {
-                            favorites.forEach { f ->
-                                val sel = f.id == activeFav?.id
-                                Text(
-                                    "${f.name} (${f.items.size})",
-                                    fontSize = 13.sp,
-                                    color = if (sel) P.onAccent else P.text,
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(if (sel) P.accent else P.surface)
-                                        .border(1.dp, if (sel) P.accent else P.border, CircleShape)
-                                        .clickable { activeFavId = f.id }
-                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                            listOf(
+                                "favorites" to "收藏夹(${favorites.size})",
+                                "watchlist" to "观看列表(${watchlist.size})",
+                                "history" to "历史(${historyList.size})",
+                            ).forEach { (k, lbl) ->
+                                val active = librarySubTab == k
+                                Box(
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(if (active) P.surface else Color.Transparent)
+                                        .clickable {
+                                            librarySubTab = k
+                                            multiSelect = false
+                                            selectedMap.clear()
+                                            loadLibrary()
+                                            if (k == "favorites") loadDownloads()
+                                        }
+                                        .padding(vertical = 7.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        lbl,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (active) P.text else P.text3,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+
+                        when (librarySubTab) {
+                            "watchlist" -> {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    PrimaryButton("顺序播放", icon = LineIcons.Play, enabled = watchlist.isNotEmpty(), modifier = Modifier.weight(1f)) {
+                                        playList("watchlist", "sequential")
+                                    }
+                                    OutlineButton("随机播放", modifier = Modifier.weight(1f)) { playList("watchlist", "shuffle") }
+                                    if (watchlist.isNotEmpty()) {
+                                        TextButton(onClick = {
+                                            callApi("library_action", JSONObject().put("action", "watchlist_clear").put("payload", JSONObject())) { r ->
+                                                if (r.optBoolean("ok")) r.optJSONObject("data")?.let(::applyLibrary)
+                                            }
+                                        }) { Text("清空", color = P.err, fontSize = 13.sp) }
+                                    }
+                                }
+                                LibraryGrid(
+                                    items = watchlist,
+                                    emptyText = "观看列表为空，可在详情页或长按多选添加视频。",
+                                    pluginId = source.pluginId,
+                                    sourceKey = source.key,
+                                    multiSelect = multiSelect,
+                                    selectedMap = selectedMap,
+                                    bottomPad = contentBottomPad,
+                                    onOpen = {
+                                        if (it.localUri.isNotEmpty() && Storage.uriExists(ctx, it.localUri)) {
+                                            playLocalCards(it, watchlist, "sequential")
+                                        } else {
+                                            openDetail(it.id, queueOverride = watchlist, queueMode = "sequential")
+                                        }
+                                    },
+                                    onLongPress = { multiSelect = true; selectedMap[it.id] = it },
                                 )
                             }
-                            Text(
-                                "+ 新建",
-                                fontSize = 13.sp,
-                                color = P.accent,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .border(1.dp, P.accent, CircleShape)
-                                    .clickable { newFavName = ""; showCreateFav = true }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                            )
-                        }
-                        if (activeFav != null) {
-                            val shownFavItems = if (favLocalOnly) activeFav.items.filter { it.downloaded || it.localUri.isNotEmpty() } else activeFav.items
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 14.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                PrimaryButton(
-                                    if (favLocalOnly) "▶ 离线连播" else "▶ 顺序播放",
-                                    enabled = shownFavItems.isNotEmpty(),
+
+                            "favorites" -> {
+                                val activeFav = favorites.firstOrNull { it.id == activeFavId } ?: favorites.firstOrNull()
+                                FlowRow(
+                                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    playList("favorite", "sequential", activeFav.id, localOnly = favLocalOnly)
-                                }
-                                OutlineButton(if (favLocalOnly) "随机离线" else "随机播放") {
-                                    playList("favorite", "shuffle", activeFav.id, localOnly = favLocalOnly)
-                                }
-                                FilterChipTag("仅看本地", favLocalOnly) { favLocalOnly = !favLocalOnly }
-                                OutlineButton("目录设置") {
-                                    favDirTarget = activeFav
-                                    favDirInput = activeFav.subfolder
-                                    favPrivateMode = when (activeFav.privateMode) {
-                                        null -> "follow"
-                                        true -> "private"
-                                        false -> "normal"
+                                    favorites.forEach { f ->
+                                        val sel = f.id == activeFav?.id
+                                        Text(
+                                            "${f.name} (${f.items.size})",
+                                            fontSize = 12.sp,
+                                            color = if (sel) P.onAccent else P.text,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(if (sel) P.accent else P.surface)
+                                                .border(1.dp, if (sel) P.accent else P.border, CircleShape)
+                                                .clickable { activeFavId = f.id }
+                                                .padding(horizontal = 11.dp, vertical = 5.dp),
+                                        )
                                     }
+                                    Text(
+                                        "+ 新建",
+                                        fontSize = 12.sp,
+                                        color = P.accent,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .border(1.dp, P.accent, CircleShape)
+                                            .clickable { newFavName = ""; showCreateFav = true }
+                                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                                    )
                                 }
-                                OutlineButton("重命名") {
-                                    renameFavTarget = activeFav
-                                    renameFavInput = activeFav.name
-                                }
-                                if (favorites.size > 1) {
-                                    TextButton(onClick = {
-                                        callApi(
-                                            "library_action",
-                                            JSONObject().put("action", "fav_delete")
-                                                .put("payload", JSONObject().put("favorite_id", activeFav.id)),
-                                        ) { r ->
-                                            if (r.optBoolean("ok")) {
-                                                r.optJSONObject("data")?.let(::applyLibrary)
-                                                vm.toast("已删除收藏夹")
+                                if (activeFav != null) {
+                                    val shownFavItems = if (favLocalOnly) activeFav.items.filter { it.downloaded || it.localUri.isNotEmpty() } else activeFav.items
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        PrimaryButton(
+                                            if (favLocalOnly) "离线连播" else "顺序播放",
+                                            icon = LineIcons.Play,
+                                            enabled = shownFavItems.isNotEmpty(),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            playList("favorite", "sequential", activeFav.id, localOnly = favLocalOnly)
+                                        }
+                                        OutlineButton(if (favLocalOnly) "随机离线" else "随机") {
+                                            playList("favorite", "shuffle", activeFav.id, localOnly = favLocalOnly)
+                                        }
+                                        FilterChipTag("仅本地", favLocalOnly) { favLocalOnly = !favLocalOnly }
+                                        Box {
+                                            RoundIcon(LineIcons.More, onClick = { showFavMoreMenu = true })
+                                            DropdownMenu(showFavMoreMenu, { showFavMoreMenu = false }) {
+                                                DropdownMenuItem(
+                                                    text = { Text("目录与私密设置") },
+                                                    onClick = {
+                                                        showFavMoreMenu = false
+                                                        favDirTarget = activeFav
+                                                        favDirInput = activeFav.subfolder
+                                                        favPrivateMode = when (activeFav.privateMode) {
+                                                            null -> "follow"
+                                                            true -> "private"
+                                                            false -> "normal"
+                                                        }
+                                                    },
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("重命名收藏夹") },
+                                                    onClick = {
+                                                        showFavMoreMenu = false
+                                                        renameFavTarget = activeFav
+                                                        renameFavInput = activeFav.name
+                                                    },
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("导出收藏夹备份") },
+                                                    onClick = { showFavMoreMenu = false; exportFavLauncher.launch("plugin-favorites.json") },
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("导入收藏夹备份") },
+                                                    onClick = { showFavMoreMenu = false; importFavLauncher.launch(arrayOf("application/json", "*/*")) },
+                                                )
+                                                if (favorites.size > 1) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("删除该收藏夹", color = P.err) },
+                                                        onClick = {
+                                                            showFavMoreMenu = false
+                                                            callApi(
+                                                                "library_action",
+                                                                JSONObject().put("action", "fav_delete")
+                                                                    .put("payload", JSONObject().put("favorite_id", activeFav.id)),
+                                                            ) { r ->
+                                                                if (r.optBoolean("ok")) {
+                                                                    r.optJSONObject("data")?.let(::applyLibrary)
+                                                                    vm.toast("已删除收藏夹")
+                                                                }
+                                                            }
+                                                        },
+                                                    )
+                                                }
                                             }
                                         }
-                                    }) { Text("删除", color = P.err, fontSize = 13.sp) }
-                                }
-                                TextButton(onClick = { exportFavLauncher.launch("plugin-favorites.json") }) {
-                                    Text("导出", color = P.text2, fontSize = 13.sp)
-                                }
-                                TextButton(onClick = { importFavLauncher.launch(arrayOf("application/json", "*/*")) }) {
-                                    Text("导入", color = P.text2, fontSize = 13.sp)
+                                    }
+                                    LibraryGrid(
+                                        items = shownFavItems,
+                                        emptyText = if (favLocalOnly) "收藏夹「${activeFav.name}」还没有本地已下载视频。" else "收藏夹「${activeFav.name}」还没有视频。",
+                                        pluginId = source.pluginId,
+                                        sourceKey = source.key,
+                                        multiSelect = multiSelect,
+                                        selectedMap = selectedMap,
+                                        bottomPad = contentBottomPad,
+                                        onOpen = {
+                                            if (it.localUri.isNotEmpty() && Storage.uriExists(ctx, it.localUri)) {
+                                                playLocalCards(it, shownFavItems, "sequential")
+                                            } else {
+                                                openDetail(it.id, queueOverride = shownFavItems, queueMode = "sequential")
+                                            }
+                                        },
+                                        onLongPress = { multiSelect = true; selectedMap[it.id] = it },
+                                    )
                                 }
                             }
-                            LibraryGrid(
-                                items = shownFavItems,
-                                emptyText = if (favLocalOnly) "收藏夹「${activeFav.name}」还没有本地已下载视频。" else "收藏夹「${activeFav.name}」还没有视频。",
-                                pluginId = source.pluginId,
-                                sourceKey = source.key,
-                                multiSelect = multiSelect,
-                                selectedMap = selectedMap,
-                                bottomPad = contentBottomPad,
-                                onOpen = {
-                                    if (it.localUri.isNotEmpty() && Storage.uriExists(ctx, it.localUri)) {
-                                        playLocalCards(it, shownFavItems, "sequential")
-                                    } else {
-                                        openDetail(it.id, queueOverride = shownFavItems, queueMode = "sequential")
-                                    }
-                                },
-                                onLongPress = { multiSelect = true; selectedMap[it.id] = it },
-                            )
-                        }
-                    }
-                }
 
-                "history" -> {
-                    Column(Modifier.fillMaxSize()) {
-                        if (historyList.isNotEmpty()) {
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.End,
-                            ) {
-                                TextButton(onClick = {
-                                    callApi("library_action", JSONObject().put("action", "history_clear").put("payload", JSONObject())) { r ->
-                                        if (r.optBoolean("ok")) r.optJSONObject("data")?.let(::applyLibrary)
+                            else -> {
+                                if (historyList.isNotEmpty()) {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.End,
+                                    ) {
+                                        TextButton(onClick = {
+                                            callApi("library_action", JSONObject().put("action", "history_clear").put("payload", JSONObject())) { r ->
+                                                if (r.optBoolean("ok")) r.optJSONObject("data")?.let(::applyLibrary)
+                                            }
+                                        }) { Text("清空历史", color = P.err, fontSize = 13.sp) }
                                     }
-                                }) { Text("清空历史", color = P.err, fontSize = 13.sp) }
+                                }
+                                LibraryGrid(
+                                    items = historyList,
+                                    emptyText = "暂无观看历史，使用内置播放器播放后会自动记录进度。",
+                                    pluginId = source.pluginId,
+                                    sourceKey = source.key,
+                                    multiSelect = multiSelect,
+                                    selectedMap = selectedMap,
+                                    bottomPad = contentBottomPad,
+                                    onOpen = {
+                                        if (it.localUri.isNotEmpty() && Storage.uriExists(ctx, it.localUri)) {
+                                            playLocalCards(it, historyList.filter { x -> x.localUri.isNotEmpty() }, "sequential")
+                                        } else {
+                                            openDetail(it.id)
+                                        }
+                                    },
+                                    onLongPress = { multiSelect = true; selectedMap[it.id] = it },
+                                )
                             }
                         }
-                        LibraryGrid(
-                            items = historyList,
-                            emptyText = "暂无观看历史，使用内置播放器播放后会自动记录进度。",
-                            pluginId = source.pluginId,
-                            sourceKey = source.key,
-                            multiSelect = multiSelect,
-                            selectedMap = selectedMap,
-                            bottomPad = contentBottomPad,
-                            onOpen = { openDetail(it.id) },
-                            onLongPress = { multiSelect = true; selectedMap[it.id] = it },
-                        )
                     }
                 }
 
@@ -1584,11 +1722,85 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
             }
             }
             }
+            // 固定底部 5 标签导航栏（无需左右滑动，全部核心入口一屏直达）
+            if (!multiSelect) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(P.border))
+                val activeTaskCount = downloadTasks.count { it.isActive }
+                val dlBadge = when {
+                    activeTaskCount > 0 -> "$activeTaskCount"
+                    downloadedItems.isNotEmpty() -> "${downloadedItems.size}"
+                    else -> ""
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(P.surface)
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val navItems = listOf(
+                        Triple("home", "首页", LineIcons.Home),
+                        Triple("search", "搜索", LineIcons.Search),
+                        Triple("downloads", "下载", LineIcons.Download),
+                        Triple("library", "片单", LineIcons.Star),
+                        Triple("manage", "管理", LineIcons.Settings),
+                    )
+                    navItems.forEach { (key, label, icon) ->
+                        val active = tab == key
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    tab = key
+                                    multiSelect = false
+                                    selectedMap.clear()
+                                    if (key == "home" && homeSections.isEmpty() && verified) loadHome()
+                                    if (key == "search" && searchItems.isEmpty() && verified) loadSearch(1)
+                                    if (key == "downloads") { loadDownloads(); loadLibrary() }
+                                    if (key in setOf("library", "manage")) {
+                                        loadLibrary()
+                                        if (key == "library") loadDownloads()
+                                    }
+                                }
+                                .padding(vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Box {
+                                LIcon(icon, if (active) P.accent else P.text3, 20.dp)
+                                if (key == "downloads" && dlBadge.isNotEmpty()) {
+                                    Text(
+                                        dlBadge,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .clip(CircleShape)
+                                            .background(if (activeTaskCount > 0) P.accent else P.primary)
+                                            .padding(horizontal = 4.dp, vertical = 0.dp),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                label,
+                                fontSize = 11.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) P.accent else P.text3,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+            }
         }
 
         // 底部悬浮多选批量操作栏（不挤压列表布局）
         if (multiSelect && detailId == null) {
-            val activeItems = when (tab) {
+            val activeTabKey = if (tab == "library") librarySubTab else tab
+            val activeItems = when (activeTabKey) {
                 "home" -> homeSections.flatMap { it.items }
                 "search" -> searchItems
                 "downloads" -> when (activeDlGroup) {
@@ -1605,7 +1817,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 else -> emptyList()
             }
             val picked = selectedMap.values.toList()
-            val curFav = if (tab == "favorites") favorites.firstOrNull { it.id == activeFavId } else null
+            val curFav = if (activeTabKey == "favorites") favorites.firstOrNull { it.id == activeFavId } else null
             val curFavName = curFav?.name.orEmpty()
             val curFavId = curFav?.id.orEmpty()
 
@@ -1691,17 +1903,17 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                 deleteDownloadTarget = picked
                             }
                         }
-                        if (tab in setOf("watchlist", "favorites", "history") && picked.isNotEmpty()) {
+                        if (activeTabKey in setOf("watchlist", "favorites", "history") && picked.isNotEmpty()) {
                             OutlineButton("移除", color = P.err) {
                                 val ids = JSONArray()
                                 picked.forEach { ids.put(it.id) }
-                                val act = when (tab) {
+                                val act = when (activeTabKey) {
                                     "watchlist" -> "watchlist_remove"
                                     "favorites" -> "fav_remove"
                                     else -> "history_remove"
                                 }
                                 val payload = JSONObject().put("ids", ids)
-                                if (tab == "favorites") payload.put("favorite_id", activeFavId)
+                                if (activeTabKey == "favorites") payload.put("favorite_id", activeFavId)
                                 callApi("library_action", JSONObject().put("action", act).put("payload", payload)) { r ->
                                     if (r.optBoolean("ok")) {
                                         r.optJSONObject("data")?.let(::applyLibrary)
@@ -2128,6 +2340,29 @@ private fun toggleSelect(map: MutableMap<String, MediaCardItem>, item: MediaCard
 }
 
 @Composable
+private fun CompactToolChip(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    tint: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(P.chip)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LIcon(icon, tint, 14.dp)
+        Spacer(Modifier.width(4.dp))
+        Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
 private fun FilterChipTag(text: String, active: Boolean, onClick: () -> Unit) {
     Text(
         text,
@@ -2205,6 +2440,7 @@ private fun CardPairRow(
     selectedIds: Set<String>,
     onCardClick: (MediaCardItem) -> Unit,
     onCardLongClick: (MediaCardItem) -> Unit,
+    cardMenuBuilder: (@Composable (MediaCardItem, () -> Unit) -> Unit)? = null,
 ) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         pair.forEach { card ->
@@ -2217,6 +2453,7 @@ private fun CardPairRow(
                 modifier = Modifier.weight(1f),
                 onClick = { onCardClick(card) },
                 onLongClick = { onCardLongClick(card) },
+                menuBuilder = if (cardMenuBuilder != null) { dismiss -> cardMenuBuilder(card, dismiss) } else null,
             )
         }
         if (pair.size == 1) Spacer(Modifier.weight(1f))
@@ -2234,7 +2471,9 @@ private fun MediaCardView(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    menuBuilder: (@Composable (() -> Unit) -> Unit)? = null,
 ) {
+    var showMenu by remember { mutableStateOf(false) }
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = P.surface,
@@ -2245,7 +2484,7 @@ private fun MediaCardView(
     ) {
         Column {
             Box(Modifier.fillMaxWidth().aspectRatio(16f / 10f).background(P.subtle)) {
-                PluginThumb(pluginId, sourceKey, card.cover, Modifier.fillMaxSize())
+                PluginThumb(pluginId, sourceKey, card.cover, Modifier.fillMaxSize(), localUri = card.localUri)
                 if (card.recordId > 0L && !card.exists) {
                     Text(
                         "文件丢失",
@@ -2272,6 +2511,21 @@ private fun MediaCardView(
                             .padding(6.dp)
                             .clip(RoundedCornerShape(5.dp))
                             .background(Color(0xD9166534))
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                }
+                if (card.group.isNotEmpty() && !multiSelect) {
+                    Text(
+                        card.group,
+                        fontSize = 10.sp,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color.Black.copy(alpha = 0.65f))
                             .padding(horizontal = 5.dp, vertical = 2.dp),
                     )
                 }
@@ -2303,7 +2557,7 @@ private fun MediaCardView(
                     }
                 }
             }
-            Column(Modifier.padding(9.dp)) {
+            Column(Modifier.padding(start = 9.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)) {
                 Text(
                     card.title,
                     fontSize = 13.sp,
@@ -2314,27 +2568,112 @@ private fun MediaCardView(
                     overflow = TextOverflow.Ellipsis,
                     lineHeight = 17.sp,
                 )
-                val sub = card.progressText.ifBlank { card.subtitle }
-                if (sub.isNotEmpty()) {
-                    Spacer(Modifier.height(3.dp))
-                    Text(sub, fontSize = 11.sp, color = P.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(3.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val sub = card.progressText.ifBlank { card.subtitle }
+                    Text(
+                        sub,
+                        fontSize = 11.sp,
+                        color = P.text3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (menuBuilder != null && !multiSelect) {
+                        Box {
+                            Box(
+                                Modifier
+                                    .clip(CircleShape)
+                                    .clickable { showMenu = true }
+                                    .padding(4.dp),
+                            ) {
+                                LIcon(LineIcons.More, P.text3, 15.dp)
+                            }
+                            DropdownMenu(showMenu, { showMenu = false }) {
+                                menuBuilder { showMenu = false }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
 
+private fun extractLocalVideoThumb(ctx: android.content.Context, rawUri: String): ImageBitmap? {
+    val s = rawUri.trim()
+    if (s.isEmpty()) return null
+    val mmr = MediaMetadataRetriever()
+    return try {
+        val u = Uri.parse(s)
+        when (u.scheme?.lowercase()) {
+            null, "" -> {
+                if (!File(s).isFile) return null
+                mmr.setDataSource(s)
+            }
+            "file" -> {
+                val p = u.path ?: return null
+                if (!File(p).isFile) return null
+                mmr.setDataSource(p)
+            }
+            else -> mmr.setDataSource(ctx, u)
+        }
+        val durMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        val timeUs = when {
+            durMs > 15_000L -> (durMs * 100L).coerceAtMost(30_000_000L) // 约 10% 处，避免黑屏片头
+            durMs > 2_000L -> 1_500_000L
+            else -> 0L
+        }
+        val bmp: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            mmr.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 300)
+                ?: mmr.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } else {
+            mmr.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        }
+        bmp?.let { raw ->
+            val scaled = if (raw.width > 540) {
+                val h = ((raw.height.toFloat() / raw.width.toFloat()) * 480f).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(raw, 480, h, true).also { if (it !== raw) raw.recycle() }
+            } else {
+                raw
+            }
+            scaled.asImageBitmap()
+        }
+    } catch (_: Throwable) {
+        null
+    } finally {
+        runCatching { mmr.release() }
+    }
+}
+
 @Composable
-private fun PluginThumb(pluginId: String, sourceKey: String, url: String, modifier: Modifier = Modifier) {
-    val cacheKey = "$pluginId:$sourceKey:$url"
+private fun PluginThumb(
+    pluginId: String,
+    sourceKey: String,
+    url: String,
+    modifier: Modifier = Modifier,
+    localUri: String = "",
+) {
+    val ctx = LocalContext.current
+    val cacheKey = "$pluginId:$sourceKey:$url|$localUri"
     var bmp by remember(cacheKey) { mutableStateOf(PluginThumbCache.get(cacheKey)) }
     LaunchedEffect(cacheKey) {
-        if (bmp != null || url.isBlank()) return@LaunchedEffect
+        if (bmp != null || (url.isBlank() && localUri.isBlank())) return@LaunchedEffect
         val loaded = withContext(Dispatchers.IO) {
-            runCatching {
-                val bytes = PyBridge.pluginsMediaImage(pluginId, sourceKey, url)
-                if (bytes.isNotEmpty()) BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() else null
-            }.getOrNull()
+            var img: ImageBitmap? = null
+            if (url.isNotBlank()) {
+                img = runCatching {
+                    val bytes = PyBridge.pluginsMediaImage(pluginId, sourceKey, url)
+                    if (bytes.isNotEmpty()) BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() else null
+                }.getOrNull()
+            }
+            if (img == null && localUri.isNotBlank()) {
+                img = extractLocalVideoThumb(ctx, localUri)
+            }
+            img
         }
         if (loaded != null) {
             PluginThumbCache.put(cacheKey, loaded)
@@ -2412,7 +2751,7 @@ private fun DetailContent(
                 .background(Color.Black)
                 .clickable { onPlay(data) },
         ) {
-            PluginThumb(pluginId, sourceKey, card.cover, Modifier.fillMaxSize())
+            PluginThumb(pluginId, sourceKey, card.cover, Modifier.fillMaxSize(), localUri = data.optString("local_uri"))
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.25f)))
             Box(
                 Modifier

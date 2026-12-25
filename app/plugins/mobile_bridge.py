@@ -25,6 +25,7 @@ log = logging.getLogger('app.plugins.mobile')
 _lock = threading.RLock()
 _manager: PluginManager | None = None
 _host: MobilePluginHost | None = None
+_history_db: str = ''
 
 MEDIA_ACTIONS = frozenset({
     'status',
@@ -244,14 +245,21 @@ class MobilePluginHost:
     @staticmethod
     def _history():
         from .. import history as _history_mod
-        db_path = _history_mod.DB_PATH
+        cands: list[str] = []
+        if _history_db:
+            cands.append(_history_db)
         if _manager is not None:
-            cand = _manager.store.root.parent / 'history.db'
-            if cand.exists() or not os.path.exists(db_path):
-                db_path = str(cand)
-        if not os.path.exists(db_path):
-            return None
-        return _history_mod.History(db_path)
+            # 电脑/测试布局：<data_dir>/history.db；Android 布局：<files_dir>/history.db（高一级目录）
+            cands.append(str(_manager.store.root.parent / 'history.db'))
+            cands.append(str(_manager.store.root.parent.parent / 'history.db'))
+        cands.append(_history_mod.DB_PATH)
+        for p in cands:
+            if p and os.path.exists(p):
+                return _history_mod.History(p)
+        if _history_db:
+            os.makedirs(os.path.dirname(_history_db) or '.', exist_ok=True)
+            return _history_mod.History(_history_db)
+        return None
 
     def plugin_list_downloads(self, plugin_id: str, platform: str = '', limit: int = 200) -> list[dict[str, Any]]:
         hist = self._history()
@@ -496,6 +504,63 @@ class MobilePluginHost:
         except Exception as e:  # noqa: BLE001
             return {'ok': False, 'message': str(e)}
 
+    def plugin_scan_local_downloads(
+        self,
+        plugin_id: str,
+        subfolders: list[str],
+        platform: str = '',
+    ) -> dict[str, Any]:
+        import hashlib
+        from urllib.parse import unquote
+        fn = self._fn('scan_local_videos')
+        if fn is None:
+            return {'ok': False, 'found': 0, 'added': 0, 'message': '当前宿主不支持扫描本地视频'}
+        clean_subs = [safe_subfolder(s) for s in (subfolders or ()) if safe_subfolder(s)]
+        try:
+            raw = str(fn(plugin_id, json.dumps(clean_subs, ensure_ascii=False)) or '[]')
+            discovered = json.loads(raw)
+        except Exception as e:  # noqa: BLE001
+            return {'ok': False, 'found': 0, 'added': 0, 'message': f'扫描本地目录失败：{e}'}
+        if not isinstance(discovered, list):
+            discovered = []
+        hist = self._history()
+        if hist is None:
+            return {'ok': False, 'found': len(discovered), 'added': 0, 'message': '历史记录不可用'}
+        added = 0
+        try:
+            existing = hist.recent(limit=2000, kind='video')
+            known_uris: set[str] = set()
+            for r in existing:
+                fp = str(r.get('filepath') or '').strip()
+                if fp:
+                    known_uris.add(fp)
+                    known_uris.add(unquote(fp))
+            for item in discovered:
+                if not isinstance(item, dict):
+                    continue
+                uri = str(item.get('uri') or '').strip()
+                if not uri:
+                    continue
+                if uri in known_uris or unquote(uri) in known_uris:
+                    continue
+                title = str(item.get('title') or item.get('name') or '本地视频').strip()
+                size = int(item.get('size') or 0)
+                vkey = 'local:' + hashlib.sha1(uri.encode('utf-8', errors='ignore')).hexdigest()[:16]
+                hist.add_record(vkey, title, str(platform or ''), '', '', '本地', uri, size)
+                known_uris.add(uri)
+                known_uris.add(unquote(uri))
+                added += 1
+        finally:
+            try:
+                hist.conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        found = len(discovered)
+        msg = f'扫描完成：发现 {found} 个本地视频，新导入 {added} 条' if added else (
+            f'扫描完成：共 {found} 个本地视频，均已在库中' if found else '未在插件目录中发现新的本地视频'
+        )
+        return {'ok': True, 'found': found, 'added': added, 'message': msg}
+
 
 def init(
     data_dir: str | os.PathLike,
@@ -503,10 +568,13 @@ def init(
     *,
     platform: str = 'android',
     host_version: str = APP_VERSION,
+    history_db: str | os.PathLike | None = None,
 ) -> PluginManager:
     """初始化移动端插件管理器并加载已启用插件。"""
-    global _manager, _host
+    global _manager, _host, _history_db
     with _lock:
+        if history_db:
+            _history_db = str(history_db)
         if _manager is not None:
             if native_host is not None:
                 set_native_host(native_host)
@@ -538,10 +606,11 @@ def manager() -> PluginManager | None:
 
 
 def reset_for_tests() -> None:
-    global _manager, _host
+    global _manager, _host, _history_db
     with _lock:
         _manager = None
         _host = None
+        _history_db = ''
 
 
 def _dumps(obj: Any) -> str:
