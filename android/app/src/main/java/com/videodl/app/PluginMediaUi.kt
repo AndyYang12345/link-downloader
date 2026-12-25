@@ -42,6 +42,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -72,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -92,6 +94,11 @@ private data class MediaCardItem(
     val duration: String,
     val watchUrl: String,
     val progressText: String = "",
+    val localUri: String = "",
+    val localQuality: String = "",
+    val localSize: Long = 0L,
+    val recordId: Long = 0L,
+    val downloaded: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -100,6 +107,26 @@ private data class MediaCardItem(
         .put("subtitle", subtitle)
         .put("duration", duration)
         .put("watch_url", watchUrl)
+        .put("local_uri", localUri)
+        .put("quality", localQuality)
+}
+
+private data class PluginDownloadTaskItem(
+    val id: String,
+    val title: String,
+    val url: String,
+    val quality: String,
+    val status: String,
+    val progress: Float,
+    val speed: Long,
+    val done: Long,
+    val total: Long,
+    val stage: String,
+    val error: String,
+    val savedUri: String,
+    val savedWhere: String,
+) {
+    val isActive get() = status in setOf("queued", "running", "merging", "converting", "burning", "saving", "finishing")
 }
 
 private data class MediaSection(val title: String, val items: List<MediaCardItem>)
@@ -109,15 +136,55 @@ private data class MediaFavFolder(
     val subfolder: String = "", val privateMode: Boolean? = null,
 )
 
-private fun parseCard(o: JSONObject): MediaCardItem = MediaCardItem(
-    id = o.optString("id"),
-    title = o.optString("title").ifBlank { o.optString("id") },
-    cover = o.optString("cover"),
-    subtitle = o.optString("subtitle"),
-    duration = o.optString("duration"),
-    watchUrl = o.optString("watch_url"),
-    progressText = o.optString("progress_text"),
-)
+private fun parseCard(o: JSONObject): MediaCardItem {
+    val localUri = o.optString("local_uri")
+    return MediaCardItem(
+        id = o.optString("id"),
+        title = o.optString("title").ifBlank { o.optString("id") },
+        cover = o.optString("cover"),
+        subtitle = o.optString("subtitle"),
+        duration = o.optString("duration"),
+        watchUrl = o.optString("watch_url"),
+        progressText = o.optString("progress_text"),
+        localUri = localUri,
+        localQuality = o.optString("local_quality").ifBlank { o.optString("quality") },
+        localSize = o.optLong("local_size", o.optLong("size", 0L)),
+        recordId = o.optLong("record_id", 0L),
+        downloaded = o.optBoolean("downloaded", localUri.isNotEmpty()),
+    )
+}
+
+private fun parseTaskArray(arr: JSONArray?): List<PluginDownloadTaskItem> {
+    if (arr == null) return emptyList()
+    return buildList {
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            add(
+                PluginDownloadTaskItem(
+                    id = o.optString("id"),
+                    title = o.optString("title").ifBlank { o.optString("url") },
+                    url = o.optString("url"),
+                    quality = o.optString("quality"),
+                    status = o.optString("status"),
+                    progress = o.optDouble("progress", 0.0).toFloat().coerceIn(0f, 1f),
+                    speed = o.optLong("speed", 0L),
+                    done = o.optLong("done", 0L),
+                    total = o.optLong("total", 0L),
+                    stage = o.optString("stage"),
+                    error = o.optString("error"),
+                    savedUri = o.optString("saved_uri"),
+                    savedWhere = o.optString("saved_where"),
+                )
+            )
+        }
+    }
+}
+
+private fun fmtBytesShort(bytes: Long): String {
+    if (bytes <= 0L) return ""
+    val mb = bytes / 1_048_576.0
+    return if (mb >= 1024.0) "%.2f GB".format(mb / 1024.0) else "%.1f MB".format(mb)
+}
 
 private fun parseCardArray(arr: JSONArray?): List<MediaCardItem> {
     if (arr == null) return emptyList()
@@ -177,6 +244,13 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
     var downloadSubfolder by remember { mutableStateOf("") }
     var perFavSubfolder by remember { mutableStateOf(false) }
     var privateSave by remember { mutableStateOf(false) }
+    var useAppPrivate by remember { mutableStateOf(false) }
+    var nomediaNotice by remember { mutableStateOf("") }
+    var favLocalOnly by remember { mutableStateOf(false) }
+    var downloadTasks by remember { mutableStateOf(listOf<PluginDownloadTaskItem>()) }
+    var downloadedItems by remember { mutableStateOf(listOf<MediaCardItem>()) }
+    var deleteDownloadTarget by remember { mutableStateOf<List<MediaCardItem>?>(null) }
+    var deleteWithFile by remember { mutableStateOf(false) }
     var favDirTarget by remember { mutableStateOf<MediaFavFolder?>(null) }
     var favDirInput by remember { mutableStateOf("") }
     var favPrivateMode by remember { mutableStateOf("follow") }
@@ -228,6 +302,20 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
             downloadSubfolder = st.optString("download_subfolder")
             perFavSubfolder = st.optBoolean("per_favorite_subfolder")
             privateSave = st.optBoolean("private_save")
+            useAppPrivate = st.optBoolean("use_app_private")
+            val notice = st.optString("nomedia_message")
+            if (notice.isNotBlank()) nomediaNotice = notice
+        }
+    }
+
+    fun loadDownloads() {
+        callApi("downloads_snapshot") { r ->
+            if (r.optBoolean("ok")) {
+                r.optJSONObject("data")?.let { d ->
+                    downloadTasks = parseTaskArray(d.optJSONArray("tasks"))
+                    downloadedItems = parseCardArray(d.optJSONArray("downloads"))
+                }
+            }
         }
     }
 
@@ -402,6 +490,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 verified = d.optBoolean("verified")
                 statusDesc = d.optString("message")
                 loadLibrary()
+                loadDownloads()
                 if (!needAgeConfirm) {
                     if (verified) loadHome() else needVerify = true
                 }
@@ -425,17 +514,55 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
         callApi("download", args) { r ->
             if (r.optBoolean("ok")) {
                 val n = r.optJSONObject("data")?.optInt("submitted", items.size) ?: items.size
-                vm.toast(if (autoDownload) "已提交 $n 个视频到下载队列" else "已加入 $n 个视频到解析页")
+                vm.toast(if (autoDownload) "已提交 $n 个视频到下载队列，可在「下载」页查看进度" else "已加入 $n 个视频到解析页")
                 multiSelect = false
                 selectedMap.clear()
+                if (autoDownload) loadDownloads()
             } else {
                 vm.toast(r.optString("error", "提交下载失败"))
             }
         }
     }
 
-    fun playList(sourceType: String, mode: String, favId: String = "") {
-        val args = JSONObject().put("source", sourceType).put("mode", mode)
+    fun playLocalCards(startCard: MediaCardItem, queueList: List<MediaCardItem>, mode: String = "sequential") {
+        val uri = startCard.localUri
+        if (uri.isEmpty() || !Storage.uriExists(ctx, uri)) {
+            vm.toast("本地文件不存在或已被移动，改用在线详情")
+            openDetail(startCard.id, queueOverride = queueList, queueMode = mode)
+            return
+        }
+        val label = if (startCard.localQuality.isNotBlank()) "本地离线 (${startCard.localQuality})" else "本地离线"
+        val streamsArr = JSONArray().put(
+            JSONObject()
+                .put("label", label)
+                .put("height", 9999)
+                .put("url", uri)
+                .put("is_local", true)
+                .put("headers", JSONObject()),
+        )
+        val qArr = JSONArray()
+        queueList.forEach { qArr.put(it.toJson()) }
+        val qIdx = queueList.indexOfFirst { it.id == startCard.id }.coerceAtLeast(0)
+        ctx.startActivity(
+            PluginPlayerActivity.intent(
+                ctx = ctx,
+                pluginId = source.pluginId,
+                sourceKey = source.key,
+                mediaId = startCard.id,
+                title = startCard.title,
+                cover = startCard.cover,
+                watchUrl = startCard.watchUrl,
+                streamsJson = streamsArr.toString(),
+                resumePos = 0.0,
+                queueJson = qArr.toString(),
+                queueIndex = qIdx,
+                queueMode = mode,
+            )
+        )
+    }
+
+    fun playList(sourceType: String, mode: String, favId: String = "", localOnly: Boolean = false) {
+        val args = JSONObject().put("source", sourceType).put("mode", mode).put("local_only", localOnly)
         if (favId.isNotEmpty()) args.put("favorite_id", favId)
         callApi("queue_build", args) { r ->
             if (!r.optBoolean("ok")) {
@@ -445,10 +572,25 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
             val d = r.optJSONObject("data") ?: return@callApi
             val qItems = parseCardArray(d.optJSONArray("items"))
             if (qItems.isEmpty()) {
-                vm.toast("当前列表为空")
+                vm.toast(if (localOnly) "当前列表还没有本地已下载的视频" else "当前列表为空")
                 return@callApi
             }
-            openDetail(qItems[0].id, queueOverride = qItems, queueMode = mode, autoLaunchPlayer = true)
+            val first = qItems[0]
+            if (localOnly || (first.localUri.isNotEmpty() && Storage.uriExists(ctx, first.localUri))) {
+                playLocalCards(first, qItems, mode)
+            } else {
+                openDetail(first.id, queueOverride = qItems, queueMode = mode, autoLaunchPlayer = true)
+            }
+        }
+    }
+
+    // 在「下载」页且有进行中任务时自动轮询进度
+    LaunchedEffect(tab, downloadTasks.any { it.isActive }) {
+        if (tab == "downloads" && downloadTasks.any { it.isActive }) {
+            while (tab == "downloads") {
+                delay(2000)
+                loadDownloads()
+            }
         }
     }
 
@@ -535,7 +677,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 },
             ) {
                 if (detailId == null && !needAgeConfirm) {
-                    if (tab in setOf("home", "search", "watchlist", "favorites", "history")) {
+                    if (tab in setOf("home", "search", "downloads", "watchlist", "favorites", "history")) {
                         TextButton(onClick = {
                             multiSelect = !multiSelect
                             if (!multiSelect) selectedMap.clear()
@@ -547,6 +689,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         when (tab) {
                             "home" -> loadHome(force = true)
                             "search" -> loadSearch(searchPage, force = true)
+                            "downloads" -> { loadDownloads(); loadLibrary() }
                             else -> loadLibrary()
                         }
                     })
@@ -612,7 +755,14 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                             )
                         }
                     },
-                    onExternal = { url -> PluginHostBridge.open_external(source.pluginId, url) },
+                    onExternal = { url ->
+                        val low = url.trim().lowercase()
+                        if (low.startsWith("content://") || low.startsWith("file://") || low.startsWith("/")) {
+                            Storage.openExternal(ctx, url, "video/*")
+                        } else {
+                            PluginHostBridge.open_external(source.pluginId, url)
+                        }
+                    },
                     onDownload = { card, height, auto -> submitDownload(listOf(card), height, auto) },
                     onToggleWatchlist = { card, inList ->
                         val act = if (inList) "watchlist_remove" else "watchlist_add"
@@ -646,9 +796,16 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                     .padding(horizontal = 14.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val activeTaskCount = downloadTasks.count { it.isActive }
+                val dlLabel = when {
+                    activeTaskCount > 0 -> "下载($activeTaskCount)"
+                    downloadedItems.isNotEmpty() -> "下载(${downloadedItems.size})"
+                    else -> "下载"
+                }
                 val tabs = listOf(
                     "home" to "首页",
                     "search" to "搜索",
+                    "downloads" to dlLabel,
                     "watchlist" to "列表(${watchlist.size})",
                     "favorites" to "收藏夹",
                     "history" to "历史",
@@ -670,7 +827,11 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                 selectedMap.clear()
                                 if (key == "home" && homeSections.isEmpty() && verified) loadHome()
                                 if (key == "search" && searchItems.isEmpty() && verified) loadSearch(1)
-                                if (key in setOf("watchlist", "favorites", "history", "manage")) loadLibrary()
+                                if (key == "downloads") { loadDownloads(); loadLibrary() }
+                                if (key in setOf("watchlist", "favorites", "history", "manage")) {
+                                    loadLibrary()
+                                    if (key == "favorites") loadDownloads()
+                                }
                             }
                             .padding(horizontal = 14.dp, vertical = 7.dp),
                     )
@@ -871,6 +1032,136 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                     }
                 }
 
+                "downloads" -> {
+                    val playableLocal = downloadedItems.filter { it.localUri.isNotEmpty() }
+                    LazyColumn(
+                        Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = contentBottomPad),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        item(key = "dl-bar") {
+                            Row(
+                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                PrimaryButton("▶ 顺序播本地", enabled = playableLocal.isNotEmpty()) {
+                                    playList("downloads", "sequential", localOnly = true)
+                                }
+                                OutlineButton("随机播本地") {
+                                    playList("downloads", "shuffle", localOnly = true)
+                                }
+                                OutlineButton("刷新") { loadDownloads() }
+                            }
+                        }
+                        if (downloadTasks.isNotEmpty()) {
+                            item(key = "dl-queue-head") {
+                                Text("下载队列（${downloadTasks.size}）", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                            }
+                            items(downloadTasks, key = { "task-${it.id}" }) { t ->
+                                CardBox {
+                                    Text(t.title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = P.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Spacer(Modifier.height(4.dp))
+                                    val statusLabel = when (t.status) {
+                                        "queued" -> "排队中"
+                                        "running" -> "下载中 ${(t.progress * 100).toInt()}%"
+                                        "merging", "converting", "saving", "finishing" -> t.stage.ifBlank { "处理保存中" }
+                                        "paused" -> "已暂停"
+                                        "done" -> "已完成"
+                                        "failed" -> "失败：${t.error.ifBlank { "下载出错" }}"
+                                        "cancelled" -> "已取消"
+                                        else -> t.status
+                                    }
+                                    val speedTxt = if (t.speed > 0 && t.status == "running") " · ${fmtBytesShort(t.speed)}/s" else ""
+                                    val sizeTxt = if (t.total > 0) " · ${fmtBytesShort(t.done)}/${fmtBytesShort(t.total)}" else ""
+                                    Text(
+                                        "${t.quality.ifBlank { "视频" }} · $statusLabel$speedTxt$sizeTxt",
+                                        fontSize = 12.sp,
+                                        color = if (t.status == "failed") P.err else P.text3,
+                                    )
+                                    if (t.isActive || t.status == "paused") {
+                                        Spacer(Modifier.height(6.dp))
+                                        LinearProgressIndicator(
+                                            progress = { t.progress.coerceIn(0f, 1f) },
+                                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                                            color = P.brand,
+                                            trackColor = P.border,
+                                        )
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (t.status == "running" || t.status == "queued") {
+                                            OutlineButton("暂停") {
+                                                callApi("download_action", JSONObject().put("action", "task_pause").put("payload", JSONObject().put("task_id", t.id))) { loadDownloads() }
+                                            }
+                                            OutlineButton("取消", color = P.err) {
+                                                callApi("download_action", JSONObject().put("action", "task_cancel").put("payload", JSONObject().put("task_id", t.id))) { loadDownloads() }
+                                            }
+                                        } else if (t.status == "paused") {
+                                            PrimaryButton("继续") {
+                                                callApi("download_action", JSONObject().put("action", "task_resume").put("payload", JSONObject().put("task_id", t.id))) { loadDownloads() }
+                                            }
+                                            OutlineButton("取消", color = P.err) {
+                                                callApi("download_action", JSONObject().put("action", "task_cancel").put("payload", JSONObject().put("task_id", t.id))) { loadDownloads() }
+                                            }
+                                        } else if (t.status == "failed" || t.status == "cancelled") {
+                                            PrimaryButton("重试") {
+                                                callApi("download_action", JSONObject().put("action", "task_retry").put("payload", JSONObject().put("task_id", t.id))) { loadDownloads() }
+                                            }
+                                            OutlineButton("移除") {
+                                                callApi("download_action", JSONObject().put("action", "task_remove").put("payload", JSONObject().put("task_id", t.id))) { loadDownloads() }
+                                            }
+                                        } else if (t.status == "done" && t.savedUri.isNotEmpty()) {
+                                            PrimaryButton("本地播放", icon = LineIcons.Play) {
+                                                playLocalCards(
+                                                    MediaCardItem(
+                                                        id = t.id,
+                                                        title = t.title,
+                                                        cover = "",
+                                                        subtitle = t.quality,
+                                                        duration = "",
+                                                        watchUrl = t.url,
+                                                        localUri = t.savedUri,
+                                                        localQuality = t.quality,
+                                                        downloaded = true,
+                                                    ),
+                                                    playableLocal,
+                                                    "sequential",
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        item(key = "dl-local-head") {
+                            Text("本地已下载（${downloadedItems.size}）", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                        }
+                        if (downloadedItems.isEmpty()) {
+                            item(key = "dl-local-empty") {
+                                Box(Modifier.fillMaxWidth().padding(vertical = 28.dp), contentAlignment = Alignment.Center) {
+                                    Text("暂无已下载视频；批量下载后将直接显示在这里，支持离线本地播放与收藏夹归类。", fontSize = 13.sp, color = P.text3)
+                                }
+                            }
+                        } else {
+                            items(downloadedItems.chunked(2), key = { row -> "dl-${row.joinToString("-") { "${it.id}_${it.recordId}" }}" }) { pair ->
+                                CardPairRow(
+                                    pair = pair,
+                                    pluginId = source.pluginId,
+                                    sourceKey = source.key,
+                                    multiSelect = multiSelect,
+                                    selectedIds = selectedMap.keys,
+                                    onCardClick = { c ->
+                                        if (multiSelect) toggleSelect(selectedMap, c)
+                                        else playLocalCards(c, playableLocal, "sequential")
+                                    },
+                                    onCardLongClick = { multiSelect = true; selectedMap[it.id] = it },
+                                )
+                            }
+                        }
+                    }
+                }
+
                 "watchlist" -> {
                     Column(Modifier.fillMaxSize()) {
                         Row(
@@ -939,6 +1230,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                             )
                         }
                         if (activeFav != null) {
+                            val shownFavItems = if (favLocalOnly) activeFav.items.filter { it.downloaded || it.localUri.isNotEmpty() } else activeFav.items
                             Row(
                                 Modifier
                                     .fillMaxWidth()
@@ -947,12 +1239,16 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                PrimaryButton("▶ 顺序播放", enabled = activeFav.items.isNotEmpty()) {
-                                    playList("favorite", "sequential", activeFav.id)
+                                PrimaryButton(
+                                    if (favLocalOnly) "▶ 离线连播" else "▶ 顺序播放",
+                                    enabled = shownFavItems.isNotEmpty(),
+                                ) {
+                                    playList("favorite", "sequential", activeFav.id, localOnly = favLocalOnly)
                                 }
-                                OutlineButton("随机播放") {
-                                    playList("favorite", "shuffle", activeFav.id)
+                                OutlineButton(if (favLocalOnly) "随机离线" else "随机播放") {
+                                    playList("favorite", "shuffle", activeFav.id, localOnly = favLocalOnly)
                                 }
+                                FilterChipTag("仅看本地", favLocalOnly) { favLocalOnly = !favLocalOnly }
                                 OutlineButton("目录设置") {
                                     favDirTarget = activeFav
                                     favDirInput = activeFav.subfolder
@@ -988,14 +1284,20 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                 }
                             }
                             LibraryGrid(
-                                items = activeFav.items,
-                                emptyText = "收藏夹「${activeFav.name}」还没有视频。",
+                                items = shownFavItems,
+                                emptyText = if (favLocalOnly) "收藏夹「${activeFav.name}」还没有本地已下载视频。" else "收藏夹「${activeFav.name}」还没有视频。",
                                 pluginId = source.pluginId,
                                 sourceKey = source.key,
                                 multiSelect = multiSelect,
                                 selectedMap = selectedMap,
                                 bottomPad = contentBottomPad,
-                                onOpen = { openDetail(it.id, queueOverride = activeFav.items, queueMode = "sequential") },
+                                onOpen = {
+                                    if (it.localUri.isNotEmpty() && Storage.uriExists(ctx, it.localUri)) {
+                                        playLocalCards(it, shownFavItems, "sequential")
+                                    } else {
+                                        openDetail(it.id, queueOverride = shownFavItems, queueMode = "sequential")
+                                    }
+                                },
                                 onLongPress = { multiSelect = true; selectedMap[it.id] = it },
                             )
                         }
@@ -1039,16 +1341,17 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         CardBox {
-                            Text("独立下载目录", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                            Text("独立下载目录与私密模式", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
                             Spacer(Modifier.height(4.dp))
                             val defaultSub = source.pluginId.trim().trimStart('.').ifEmpty { "plugin" }
-                            val shownSub = if (privateSave) {
-                                "." + downloadSubfolder.trim().trimStart('.').ifEmpty { defaultSub }
+                            val cleanSub = downloadSubfolder.trim().trimStart('.').ifEmpty { defaultSub }
+                            val locDesc = if (useAppPrivate) {
+                                "App 私有库/$cleanSub（系统相册不会扫描，卸载应用会一并清除）"
                             } else {
-                                downloadSubfolder.ifBlank { "默认" }
+                                "${Storage.describe(ctx)}/$cleanSub" + if (privateSave) "（已启用 .nomedia 隐藏）" else ""
                             }
                             Text(
-                                "下载的视频将保存在宿主下载目录下的指定子目录中（当前位置：${Storage.describe(ctx)}/$shownSub）。",
+                                "当前保存位置：$locDesc。目录名固定不变，切换私密模式不会迁移或丢失已下载文件。",
                                 fontSize = 12.sp,
                                 color = P.text3,
                                 lineHeight = 18.sp,
@@ -1057,7 +1360,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                             OutlinedTextField(
                                 value = downloadSubfolder,
                                 onValueChange = { downloadSubfolder = it },
-                                label = { Text("子目录名称（留空则直接存到根目录）") },
+                                label = { Text("固定子目录名称（默认 $defaultSub）") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -1080,10 +1383,26 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Column(Modifier.weight(1f)) {
-                                    Text("私密保存", fontSize = 14.sp, color = P.text)
-                                    Text("开启后存到点号开头的隐藏目录（默认 .$defaultSub），关闭存到常规子目录；收藏夹可单独覆盖", fontSize = 12.sp, color = P.text3)
+                                    Text("私密模式（写入 .nomedia）", fontSize = 14.sp, color = P.text)
+                                    Text("在固定子目录内写入 .nomedia 避免系统相册收录，不更改目录名", fontSize = 12.sp, color = P.text3)
                                 }
                                 Switch(checked = privateSave, onCheckedChange = { privateSave = it })
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("App 私有库兜底", fontSize = 14.sp, color = P.text)
+                                    Text("存到 Android/data 应用专属目录，图库永不扫描（无需自选文件夹，卸载会清除）", fontSize = 12.sp, color = P.text3)
+                                }
+                                Switch(checked = useAppPrivate, onCheckedChange = { useAppPrivate = it })
+                            }
+                            if (nomediaNotice.isNotBlank()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(nomediaNotice, fontSize = 12.sp, color = P.accent, lineHeight = 17.sp)
                             }
                             Spacer(Modifier.height(10.dp))
                             PrimaryButton("保存下载目录设置") {
@@ -1094,12 +1413,16 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                         JSONObject()
                                             .put("download_subfolder", downloadSubfolder.trim())
                                             .put("per_favorite_subfolder", perFavSubfolder)
-                                            .put("private_save", privateSave),
+                                            .put("private_save", privateSave)
+                                            .put("use_app_private", useAppPrivate),
                                     ),
                                 ) { r ->
                                     if (r.optBoolean("ok")) {
-                                        r.optJSONObject("data")?.let(::applyLibrary)
-                                        vm.toast("已保存下载目录设置")
+                                        val d = r.optJSONObject("data")
+                                        d?.let(::applyLibrary)
+                                        val msg = d?.optJSONObject("settings")?.optString("nomedia_message").orEmpty()
+                                        if (msg.isNotBlank()) nomediaNotice = msg
+                                        vm.toast(msg.ifBlank { "已保存下载目录设置" })
                                     } else {
                                         vm.toast(r.optString("error", "保存失败"))
                                     }
@@ -1145,8 +1468,12 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
             val activeItems = when (tab) {
                 "home" -> homeSections.flatMap { it.items }
                 "search" -> searchItems
+                "downloads" -> downloadedItems
                 "watchlist" -> watchlist
-                "favorites" -> favorites.firstOrNull { it.id == activeFavId }?.items.orEmpty()
+                "favorites" -> {
+                    val fItems = favorites.firstOrNull { it.id == activeFavId }?.items.orEmpty()
+                    if (favLocalOnly) fItems.filter { it.downloaded || it.localUri.isNotEmpty() } else fItems
+                }
                 "history" -> historyList
                 else -> emptyList()
             }
@@ -1210,6 +1537,15 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                             }
                         }
                         OutlineButton("收藏夹") { if (picked.isNotEmpty()) favPickerItems = picked }
+                        if (tab == "downloads" && picked.size == 1 && picked[0].localUri.isNotEmpty()) {
+                            OutlineButton("外部播放") { Storage.openExternal(ctx, picked[0].localUri, "video/*") }
+                        }
+                        if (tab == "downloads" && picked.isNotEmpty()) {
+                            OutlineButton("删除记录", color = P.err) {
+                                deleteWithFile = false
+                                deleteDownloadTarget = picked
+                            }
+                        }
                         if (tab in setOf("watchlist", "favorites", "history") && picked.isNotEmpty()) {
                             OutlineButton("移除", color = P.err) {
                                 val ids = JSONArray()
@@ -1332,7 +1668,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
     favDirTarget?.let { target ->
         PluginAlertDialog(
             title = "收藏夹目录设置",
-            body = "目录名留空时使用全局设置；选择「私密」会在目录名前加 .（例如 精选 / .精选）。",
+            body = "目录名留空时使用全局设置；开启「私密」会在该目录内写入 .nomedia 隐藏标记（不再更改目录名）。",
             confirm = "保存",
             dismiss = "取消",
             extra = {
@@ -1350,7 +1686,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         FilterChipTag("跟随全局", favPrivateMode == "follow") { favPrivateMode = "follow" }
-                        FilterChipTag("私密（.开头）", favPrivateMode == "private") { favPrivateMode = "private" }
+                        FilterChipTag("私密（.nomedia）", favPrivateMode == "private") { favPrivateMode = "private" }
                         FilterChipTag("普通", favPrivateMode == "normal") { favPrivateMode = "normal" }
                     }
                 }
@@ -1441,6 +1777,52 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 }
             },
             onDismiss = { favPickerItems = null },
+        )
+    }
+
+    // 删除本地下载记录 / 文件确认弹窗
+    deleteDownloadTarget?.let { targets ->
+        PluginAlertDialog(
+            title = "删除下载记录（${targets.size} 项）",
+            body = "确定从下载记录中移除所选视频？",
+            confirm = "删除",
+            dismiss = "取消",
+            danger = true,
+            extra = {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { deleteWithFile = !deleteWithFile }
+                        .padding(top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = deleteWithFile, onCheckedChange = { deleteWithFile = it })
+                    Text("同时删除手机上的本地视频文件", fontSize = 13.sp, color = P.err)
+                }
+            },
+            onConfirm = {
+                val ids = JSONArray()
+                targets.forEach { if (it.recordId > 0L) ids.put(it.recordId) }
+                val withFile = deleteWithFile
+                deleteDownloadTarget = null
+                callApi(
+                    "download_action",
+                    JSONObject()
+                        .put("action", "delete_downloads")
+                        .put("payload", JSONObject().put("record_ids", ids).put("delete_file", withFile)),
+                ) { r ->
+                    if (r.optBoolean("ok")) {
+                        vm.toast(if (withFile) "已删除记录与本地文件" else "已移除下载记录")
+                        multiSelect = false
+                        selectedMap.clear()
+                        loadDownloads()
+                        loadLibrary()
+                    } else {
+                        vm.toast(r.optString("error", "删除失败"))
+                    }
+                }
+            },
+            onDismiss = { deleteDownloadTarget = null },
         )
     }
 }
@@ -1568,6 +1950,22 @@ private fun MediaCardView(
         Column {
             Box(Modifier.fillMaxWidth().aspectRatio(16f / 10f).background(P.subtle)) {
                 PluginThumb(pluginId, sourceKey, card.cover, Modifier.fillMaxSize())
+                if (card.downloaded || card.localUri.isNotEmpty()) {
+                    Text(
+                        if (card.localQuality.isNotBlank()) "本地·${card.localQuality}" else "本地",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFDCFCE7),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color(0xD9166534))
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                }
                 if (card.duration.isNotEmpty()) {
                     Text(
                         card.duration,
@@ -1741,8 +2139,10 @@ private fun DetailContent(
         }
 
         // 操作按钮
+        val hasLocal = (streamsArr.length() > 0 && streamsArr.optJSONObject(0)?.optBoolean("is_local", false) == true) ||
+            data.optString("local_uri").isNotEmpty()
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            PrimaryButton("内置播放", icon = LineIcons.Play) { onPlay(data) }
+            PrimaryButton(if (hasLocal) "本地离线播放" else "内置播放", icon = LineIcons.Play) { onPlay(data) }
             if (streamsArr.length() > 0) {
                 val firstUrl = streamsArr.optJSONObject(0)?.optString("url").orEmpty()
                 if (firstUrl.isNotEmpty()) OutlineButton("外部播放", icon = LineIcons.External) { onExternal(firstUrl) }

@@ -3,6 +3,7 @@ package com.videodl.app
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.view.ViewGroup
@@ -15,12 +16,14 @@ import androidx.activity.enableEdgeToEdge
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,6 +31,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -52,8 +57,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -77,13 +84,17 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 data class PluginStreamItem(
     val label: String,
     val height: Int,
     val url: String,
     val headers: Map<String, String>,
+    val isLocal: Boolean = false,
 )
 
 data class PluginQueueEntry(
@@ -91,12 +102,15 @@ data class PluginQueueEntry(
     val title: String,
     val cover: String,
     val watchUrl: String,
+    val localUri: String = "",
+    val quality: String = "",
 )
 
 /**
- * 通用插件内置视频播放器（Media3 ExoPlayer + OkHttp 自定义请求头）：
- * - 默认手动起播（居中经典播放三角），单击画面播放/暂停，双击切换横竖屏全屏；
- * - 支持清晰度无缝切换、倍速、快进退、断点续播、播放队列顺序/随机切换与播完自动连播。
+ * 通用插件内置视频播放器（Media3 ExoPlayer：支持本地 content:///file:// 离线直播与 OkHttp 在线播放）：
+ * - 手动起播居中播放三角，单击显示/隐藏控制栏（未起播时单击直接开播），双击左侧 -10s / 右侧 +10s / 中间切换横竖屏全屏；
+ * - 长按 2.0x 临时倍速，左右横滑拖进度，左半屏上下滑调亮度，右半屏上下滑调音量；
+ * - 支持锁屏防误触、队列抽屉切集、本地离线队列免网连播、清晰度与倍速切换及外部播放器打开。
  */
 @OptIn(UnstableApi::class)
 class PluginPlayerActivity : ComponentActivity() {
@@ -180,6 +194,11 @@ class PluginPlayerActivity : ComponentActivity() {
         }
     }
 
+    private fun isLocalUrl(u: String): Boolean {
+        val low = u.trim().lowercase()
+        return low.startsWith("content://") || low.startsWith("file://") || low.startsWith("/")
+    }
+
     private fun parseStreams(raw: String): List<PluginStreamItem> {
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
         return buildList {
@@ -187,21 +206,25 @@ class PluginPlayerActivity : ComponentActivity() {
                 val o = arr.optJSONObject(i) ?: continue
                 val u = o.optString("url").trim()
                 if (u.isEmpty()) continue
+                val local = o.optBoolean("is_local", false) || isLocalUrl(u)
                 val hdrs = linkedMapOf<String, String>()
-                o.optJSONObject("headers")?.let { hObj ->
-                    val ks = hObj.keys()
-                    while (ks.hasNext()) {
-                        val k = ks.next()
-                        val v = hObj.optString(k, "")
-                        if (k.isNotBlank() && v.isNotBlank()) hdrs[k] = v
+                if (!local) {
+                    o.optJSONObject("headers")?.let { hObj ->
+                        val ks = hObj.keys()
+                        while (ks.hasNext()) {
+                            val k = ks.next()
+                            val v = hObj.optString(k, "")
+                            if (k.isNotBlank() && v.isNotBlank()) hdrs[k] = v
+                        }
                     }
                 }
                 add(
                     PluginStreamItem(
-                        label = o.optString("label").ifBlank { "${o.optInt("height", 0)}p" },
+                        label = o.optString("label").ifBlank { if (local) "本地离线" else "${o.optInt("height", 0)}p" },
                         height = o.optInt("height", 0),
                         url = u,
                         headers = hdrs,
+                        isLocal = local,
                     )
                 )
             }
@@ -221,6 +244,8 @@ class PluginPlayerActivity : ComponentActivity() {
                         title = o.optString("title"),
                         cover = o.optString("cover"),
                         watchUrl = o.optString("watch_url"),
+                        localUri = o.optString("local_uri"),
+                        quality = o.optString("quality"),
                     )
                 )
             }
@@ -228,6 +253,9 @@ class PluginPlayerActivity : ComponentActivity() {
     }
 
     private fun buildMediaSourceFactory(stream: PluginStreamItem): DefaultMediaSourceFactory {
+        if (stream.isLocal) {
+            return DefaultMediaSourceFactory(this)
+        }
         val hdrs = LinkedHashMap(stream.headers)
         if (hdrs.keys.none { it.equals("Cookie", true) }) {
             val cmCookie = CookieManager.getInstance().getCookie(stream.url).orEmpty()
@@ -237,6 +265,17 @@ class PluginPlayerActivity : ComponentActivity() {
             if (hdrs.isNotEmpty()) setDefaultRequestProperties(hdrs)
         }
         return DefaultMediaSourceFactory(this).setDataSourceFactory(dsFactory)
+    }
+
+    private fun toPlayableUri(url: String): Uri =
+        if (url.startsWith("/")) Uri.fromFile(File(url)) else Uri.parse(url)
+
+    private fun openExternalStream(stream: PluginStreamItem) {
+        if (stream.isLocal) {
+            Storage.openExternal(this, stream.url, "video/*")
+        } else {
+            PluginHostBridge.open_external(pluginId, stream.url)
+        }
     }
 
     private fun saveProgressAsync(posSec: Double, durSec: Double) {
@@ -316,6 +355,18 @@ class PluginPlayerActivity : ComponentActivity() {
         var seekDraft by remember { mutableFloatStateOf(0f) }
         var showQualityMenu by remember { mutableStateOf(false) }
         var showSpeedMenu by remember { mutableStateOf(false) }
+        var showQueueDrawer by remember { mutableStateOf(false) }
+        var locked by remember { mutableStateOf(false) }
+        var boostActive by remember { mutableStateOf(false) }
+        var hudText by remember { mutableStateOf("") }
+        var hudSeq by remember { mutableIntStateOf(0) }
+        var boxSize by remember { mutableStateOf(IntSize.Zero) }
+        val audioMgr = remember { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+
+        fun flashHud(text: String) {
+            hudText = text
+            hudSeq++
+        }
 
         val player = remember {
             ExoPlayer.Builder(this@PluginPlayerActivity).build().also { exoPlayer = it }
@@ -324,7 +375,7 @@ class PluginPlayerActivity : ComponentActivity() {
         fun loadStream(stream: PluginStreamItem, startMs: Long, autoPlay: Boolean) {
             errorMsg = ""
             val factory = buildMediaSourceFactory(stream)
-            val mediaSource = factory.createMediaSource(MediaItem.fromUri(Uri.parse(stream.url)))
+            val mediaSource = factory.createMediaSource(MediaItem.fromUri(toPlayableUri(stream.url)))
             player.setMediaSource(mediaSource, startMs.coerceAtLeast(0L))
             player.playbackParameters = PlaybackParameters(speed)
             player.playWhenReady = autoPlay
@@ -337,8 +388,27 @@ class PluginPlayerActivity : ComponentActivity() {
             val safeIdx = ((newIdx % queue.size) + queue.size) % queue.size
             val entry = queue[safeIdx]
             queueIndex = safeIdx
-            buffering = true
+            showQueueDrawer = false
             errorMsg = ""
+            // 若该队列项已有本地文件且可读，直接离线起播（无需联网或 Cloudflare 验证）
+            if (entry.localUri.isNotEmpty() && Storage.uriExists(this@PluginPlayerActivity, entry.localUri)) {
+                val label = if (entry.quality.isNotBlank()) "本地离线 (${entry.quality})" else "本地离线"
+                val localStream = PluginStreamItem(label, 9999, entry.localUri, emptyMap(), isLocal = true)
+                mediaId = entry.id
+                title = entry.title
+                cover = entry.cover
+                watchUrl = entry.watchUrl
+                currentMediaId = mediaId
+                currentTitle = title
+                currentCover = cover
+                currentWatchUrl = watchUrl
+                streams = listOf(localStream)
+                streamIndex = 0
+                posMs = 0L
+                loadStream(localStream, 0L, autoPlay = true)
+                return
+            }
+            buffering = true
             scope.launch(Dispatchers.IO) {
                 val res = runCatching {
                     PyBridge.pluginsMediaCall(
@@ -438,10 +508,18 @@ class PluginPlayerActivity : ComponentActivity() {
         }
 
         // 播放中自动隐藏控制层
-        LaunchedEffect(showControls, playing, showQualityMenu, showSpeedMenu) {
-            if (showControls && playing && !showQualityMenu && !showSpeedMenu) {
-                delay(3500)
+        LaunchedEffect(showControls, playing, showQualityMenu, showSpeedMenu, showQueueDrawer, locked) {
+            if (showControls && playing && !showQualityMenu && !showSpeedMenu && !showQueueDrawer) {
+                delay(if (locked) 2000 else 3500)
                 showControls = false
+            }
+        }
+
+        // 手势提示自动消失
+        LaunchedEffect(hudSeq) {
+            if (hudText.isNotEmpty()) {
+                delay(1200)
+                hudText = ""
             }
         }
 
@@ -449,23 +527,138 @@ class PluginPlayerActivity : ComponentActivity() {
             Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .pointerInput(Unit) {
+                .onSizeChanged { boxSize = it }
+                .pointerInput(locked) {
                     detectTapGestures(
+                        onPress = {
+                            tryAwaitRelease()
+                            if (boostActive) {
+                                boostActive = false
+                                player.playbackParameters = PlaybackParameters(speed)
+                            }
+                        },
+                        onLongPress = {
+                            if (!locked && player.isPlaying) {
+                                boostActive = true
+                                player.playbackParameters = PlaybackParameters(2.0f)
+                            }
+                        },
                         onTap = {
-                            if (!started) {
+                            if (locked) {
+                                showControls = !showControls
+                            } else if (!started) {
                                 player.playWhenReady = true
                                 player.play()
                                 started = true
                                 showControls = true
+                            } else if (showQueueDrawer) {
+                                showQueueDrawer = false
                             } else {
-                                if (player.isPlaying) player.pause() else player.play()
-                                showControls = true
+                                showControls = !showControls
                             }
                         },
-                        onDoubleTap = {
-                            isLandscape = !isLandscape
-                            applyFullscreen(isLandscape)
-                            showControls = true
+                        onDoubleTap = { offset ->
+                            if (locked) return@detectTapGestures
+                            val w = boxSize.width.coerceAtLeast(1).toFloat()
+                            val safeDur = player.duration.coerceAtLeast(1L)
+                            when {
+                                offset.x < w * 0.30f -> {
+                                    val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
+                                    player.seekTo(target)
+                                    posMs = target
+                                    flashHud("快退 10 秒 · ${fmtClock(target)}")
+                                }
+                                offset.x > w * 0.70f -> {
+                                    val target = (player.currentPosition + 10_000L).coerceAtMost(safeDur)
+                                    player.seekTo(target)
+                                    posMs = target
+                                    flashHud("快进 10 秒 · ${fmtClock(target)}")
+                                }
+                                else -> {
+                                    isLandscape = !isLandscape
+                                    applyFullscreen(isLandscape)
+                                    showControls = true
+                                }
+                            }
+                        },
+                    )
+                }
+                .pointerInput(locked) {
+                    if (locked) return@pointerInput
+                    var mode = "" // seek / brightness / volume
+                    var startX = 0f
+                    var accumX = 0f
+                    var accumY = 0f
+                    var startPos = 0L
+                    var startBright = 0.5f
+                    var startVol = 0f
+                    var pendingSeek = -1L
+                    detectDragGestures(
+                        onDragStart = { offset ->
+                            mode = ""
+                            startX = offset.x
+                            accumX = 0f
+                            accumY = 0f
+                            startPos = player.currentPosition.coerceAtLeast(0L)
+                            val curBright = window.attributes.screenBrightness
+                            startBright = if (curBright in 0f..1f) curBright else 0.5f
+                            val maxVol = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                            startVol = audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVol
+                            pendingSeek = -1L
+                        },
+                        onDragEnd = {
+                            if (mode == "seek" && pendingSeek >= 0L) {
+                                player.seekTo(pendingSeek)
+                                posMs = pendingSeek
+                            }
+                            seeking = false
+                            mode = ""
+                        },
+                        onDragCancel = {
+                            seeking = false
+                            mode = ""
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            accumX += dragAmount.x
+                            accumY += dragAmount.y
+                            val w = boxSize.width.coerceAtLeast(1).toFloat()
+                            val h = boxSize.height.coerceAtLeast(1).toFloat()
+                            if (mode.isEmpty()) {
+                                if (abs(accumX) < 18f && abs(accumY) < 18f) return@detectDragGestures
+                                mode = when {
+                                    abs(accumX) > abs(accumY) -> "seek"
+                                    startX < w * 0.5f -> "brightness"
+                                    else -> "volume"
+                                }
+                            }
+                            when (mode) {
+                                "seek" -> {
+                                    val dur = player.duration.coerceAtLeast(0L)
+                                    if (dur > 0L) {
+                                        val deltaMs = ((accumX / w) * 90_000f).toLong()
+                                        val target = (startPos + deltaMs).coerceIn(0L, dur)
+                                        pendingSeek = target
+                                        seeking = true
+                                        seekDraft = (target.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                                        val sign = if (deltaMs >= 0) "+" else "-"
+                                        flashHud("${fmtClock(target)} / ${fmtClock(dur)} ($sign${fmtClock(abs(deltaMs))})")
+                                    }
+                                }
+                                "brightness" -> {
+                                    val nb = (startBright - accumY / (h * 0.75f)).coerceIn(0.05f, 1.0f)
+                                    val lp = window.attributes
+                                    lp.screenBrightness = nb
+                                    window.attributes = lp
+                                    flashHud("亮度 ${(nb * 100f).roundToInt()}%")
+                                }
+                                "volume" -> {
+                                    val maxVol = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                    val nv = (startVol - accumY / (h * 0.75f)).coerceIn(0f, 1f)
+                                    audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, (nv * maxVol).roundToInt(), 0)
+                                    flashHud("音量 ${(nv * 100f).roundToInt()}%")
+                                }
+                            }
                         },
                     )
                 },
@@ -486,7 +679,7 @@ class PluginPlayerActivity : ComponentActivity() {
             )
 
             // 居中经典播放三角（未开始播放或已暂停时显示）
-            if ((!started || !playing) && !buffering && errorMsg.isEmpty()) {
+            if (!locked && (!started || !playing) && !buffering && errorMsg.isEmpty()) {
                 Box(
                     Modifier
                         .align(Alignment.Center)
@@ -509,6 +702,34 @@ class PluginPlayerActivity : ComponentActivity() {
                     modifier = Modifier.align(Alignment.Center),
                     color = Color.White,
                 )
+            }
+
+            // 长按 2.0x 倍速浮标
+            if (boostActive) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .systemBarsPadding()
+                        .padding(top = 56.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Text("▶▶ 2.0x 倍速播放中", color = Color(0xFFFCA5A5), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+
+            // 手势反馈中心浮窗（快进退 / 亮度 / 音量）
+            if (hudText.isNotEmpty()) {
+                Box(
+                    Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.Black.copy(alpha = 0.74f))
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                ) {
+                    Text(hudText, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                }
             }
 
             if (errorMsg.isNotEmpty()) {
@@ -536,16 +757,35 @@ class PluginPlayerActivity : ComponentActivity() {
                             color = Color(0xFFFCA5A5),
                             fontSize = 14.sp,
                             modifier = Modifier.clickable {
-                                streams.getOrNull(streamIndex)?.let {
-                                    PluginHostBridge.open_external(pluginId, it.url)
-                                }
+                                streams.getOrNull(streamIndex)?.let(::openExternalStream)
                             },
                         )
                     }
                 }
             }
 
-            if (showControls || !started) {
+            // 锁屏模式下仅显示左侧解锁按钮
+            if (locked && showControls) {
+                Box(
+                    Modifier
+                        .align(Alignment.CenterStart)
+                        .systemBarsPadding()
+                        .padding(start = 16.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .clickable {
+                            locked = false
+                            showControls = true
+                            flashHud("已解锁触控")
+                        }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Text("已锁屏 · 点击解锁", color = Color.White, fontSize = 13.sp)
+                }
+            }
+
+            if (!locked && (showControls || !started)) {
+                val activeStream = streams.getOrNull(streamIndex)
                 // 顶部栏
                 Row(
                     Modifier
@@ -559,27 +799,55 @@ class PluginPlayerActivity : ComponentActivity() {
                     RoundIcon(LineIcons.ArrowLeft, onClick = { finish() }, tint = Color.White)
                     Spacer(Modifier.width(6.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(
-                            title.ifBlank { "视频播放" },
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (activeStream?.isLocal == true) {
+                                Text(
+                                    "本地离线",
+                                    color = Color(0xFF86EFAC),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color(0xFF14532D).copy(alpha = 0.85f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                            Text(
+                                title.ifBlank { "视频播放" },
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         if (queue.size > 1) {
                             Text(
-                                "队列 ${queueIndex + 1}/${queue.size} · ${if (queueMode == "shuffle") "随机" else "顺序"}",
-                                color = Color.White.copy(alpha = 0.72f),
+                                "队列 ${queueIndex + 1}/${queue.size} · ${if (queueMode == "shuffle") "随机" else "顺序"}（点击选集）",
+                                color = Color.White.copy(alpha = 0.78f),
                                 fontSize = 11.sp,
+                                modifier = Modifier.clickable { showQueueDrawer = true },
                             )
                         }
                     }
+                    Text(
+                        "锁屏",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .clickable {
+                                locked = true
+                                showControls = true
+                                flashHud("已锁屏")
+                            }
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
                     RoundIcon(
                         LineIcons.External,
-                        onClick = {
-                            streams.getOrNull(streamIndex)?.let { PluginHostBridge.open_external(pluginId, it.url) }
-                        },
+                        onClick = { activeStream?.let(::openExternalStream) },
                         tint = Color.White,
                     )
                 }
@@ -672,6 +940,15 @@ class PluginPlayerActivity : ComponentActivity() {
                                         .padding(horizontal = 8.dp, vertical = 6.dp),
                                 )
                                 Text(
+                                    "选集",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { showQueueDrawer = true }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                )
+                                Text(
                                     if (queueMode == "shuffle") "随机" else "顺序",
                                     color = if (queueMode == "shuffle") Color(0xFFFCA5A5) else Color.White,
                                     fontSize = 12.sp,
@@ -750,6 +1027,70 @@ class PluginPlayerActivity : ComponentActivity() {
                                 },
                                 tint = Color.White,
                             )
+                        }
+                    }
+                }
+            }
+
+            // 播放队列选集侧栏
+            if (showQueueDrawer && queue.isNotEmpty()) {
+                Box(
+                    Modifier
+                        .align(Alignment.CenterEnd)
+                        .fillMaxHeight()
+                        .width(290.dp)
+                        .background(Color(0xE6141414))
+                        .systemBarsPadding()
+                        .padding(14.dp),
+                ) {
+                    Column(Modifier.fillMaxSize()) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("播放队列（${queue.size}）", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "关闭",
+                                color = Color(0xFF93C5FD),
+                                fontSize = 13.sp,
+                                modifier = Modifier.clickable { showQueueDrawer = false },
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            itemsIndexed(queue) { idx, item ->
+                                val active = idx == queueIndex
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (active) Color(0x44D97757) else Color.White.copy(alpha = 0.06f))
+                                        .clickable { loadQueueItem(idx) }
+                                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        "${idx + 1}",
+                                        color = if (active) Color(0xFFFCA5A5) else Color.White.copy(alpha = 0.6f),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            item.title.ifBlank { item.id },
+                                            color = if (active) Color(0xFFFCA5A5) else Color.White,
+                                            fontSize = 13.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (item.localUri.isNotEmpty()) {
+                                            Text("本地离线", color = Color(0xFF86EFAC), fontSize = 10.sp)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

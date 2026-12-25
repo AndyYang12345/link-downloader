@@ -35,6 +35,8 @@ MEDIA_ACTIONS = frozenset({
     'search',
     'detail',
     'download',
+    'downloads_snapshot',
+    'download_action',
     'library_snapshot',
     'library_action',
     'queue_build',
@@ -42,12 +44,18 @@ MEDIA_ACTIONS = frozenset({
 
 
 def safe_subfolder(raw: Any) -> str:
-    """清洗插件指定的相对下载子目录（拒绝绝对路径、.. 越界、盘符和非法字符）。"""
+    """清洗插件指定的相对下载子目录（拒绝绝对路径、.. 越界、盘符和非法字符；允许 @app 前缀指向 App 私有库）。"""
     if not isinstance(raw, str):
         return ''
     text = raw.strip().replace('\\', '/')
     if not text or text.startswith('/'):
         return ''
+    private_root = False
+    if text == '@app':
+        return '@app'
+    if text.startswith('@app/'):
+        private_root = True
+        text = text[5:]
     parts: list[str] = []
     for seg in text.split('/'):
         seg = seg.strip()
@@ -61,6 +69,8 @@ def safe_subfolder(raw: Any) -> str:
         parts.append(clean[:80])
         if len(parts) >= 3:
             break
+    if private_root:
+        return '@app/' + '/'.join(parts) if parts else '@app'
     return '/'.join(parts)
 
 
@@ -230,6 +240,136 @@ class MobilePluginHost:
     def plugin_proxy(self) -> str:
         fn = self._fn('proxy')
         return str(fn() or '') if fn is not None else ''
+
+    @staticmethod
+    def _history():
+        from .. import history as _history_mod
+        db_path = _history_mod.DB_PATH
+        if _manager is not None:
+            cand = _manager.store.root.parent / 'history.db'
+            if cand.exists() or not os.path.exists(db_path):
+                db_path = str(cand)
+        if not os.path.exists(db_path):
+            return None
+        return _history_mod.History(db_path)
+
+    def plugin_list_downloads(self, plugin_id: str, platform: str = '', limit: int = 200) -> list[dict[str, Any]]:
+        hist = self._history()
+        if hist is None:
+            return []
+        try:
+            rows = hist.recent(limit=max(1, min(int(limit or 200), 1000)), kind='video')
+        finally:
+            try:
+                hist.conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        want = str(platform or '').strip().lower()
+        filtered = [r for r in rows if not want or str(r.get('platform') or '').strip().lower() == want]
+        uris = [str(r.get('filepath') or '') for r in filtered if r.get('filepath')]
+        exists_map: dict[str, bool] = {}
+        fn = self._fn('check_files')
+        if uris and fn is not None:
+            try:
+                raw = str(fn(plugin_id, json.dumps(uris, ensure_ascii=False)) or '{}')
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    exists_map = {str(k): bool(v) for k, v in parsed.items()}
+            except Exception:  # noqa: BLE001
+                exists_map = {}
+        out: list[dict[str, Any]] = []
+        for r in filtered:
+            fp = str(r.get('filepath') or '')
+            if fp in exists_map:
+                ok = exists_map[fp]
+            elif fp.startswith('file://'):
+                from urllib.parse import unquote, urlparse
+                ok = os.path.isfile(unquote(urlparse(fp).path))
+            elif fp and '://' not in fp:
+                ok = os.path.exists(fp)
+            else:
+                ok = bool(fp)
+            out.append({
+                'id': int(r.get('id') or 0),
+                'title': str(r.get('title') or ''),
+                'platform': str(r.get('platform') or ''),
+                'url': str(r.get('url') or ''),
+                'quality': str(r.get('quality') or ''),
+                'filepath': fp,
+                'size': int(r.get('size') or 0),
+                'ts': float(r.get('ts') or 0.0),
+                'exists': bool(ok),
+            })
+        return out
+
+    def plugin_list_tasks(self, plugin_id: str, platform: str = '') -> list[dict[str, Any]]:
+        fn = self._fn('list_tasks')
+        if fn is None:
+            return []
+        try:
+            raw = str(fn(plugin_id, str(platform or '')) or '[]')
+            data = json.loads(raw)
+            return data if isinstance(data, list) else []
+        except Exception:  # noqa: BLE001
+            return []
+
+    def plugin_task_action(self, plugin_id: str, task_id: str, action: str) -> bool:
+        fn = self._fn('task_action')
+        if fn is None:
+            return False
+        try:
+            return bool(fn(plugin_id, str(task_id or ''), str(action or '')))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def plugin_delete_download(self, plugin_id: str, record_id: int, delete_file: bool = False) -> bool:
+        hist = self._history()
+        if hist is None:
+            return False
+        try:
+            rec = hist.record(int(record_id))
+            if rec is None:
+                return False
+            if delete_file:
+                fp = str(rec.get('filepath') or '')
+                if fp:
+                    fn = self._fn('delete_file')
+                    if fn is not None:
+                        if not bool(fn(plugin_id, fp)):
+                            return False
+                    elif os.path.isfile(fp):
+                        os.remove(fp)
+            hist.delete(int(record_id))
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+        finally:
+            try:
+                hist.conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def plugin_open_local(self, plugin_id: str, path_or_uri: str, reveal: bool = False) -> bool:
+        fn = self._fn('open_local')
+        if fn is None or not path_or_uri:
+            return False
+        try:
+            return bool(fn(plugin_id, str(path_or_uri), 'video/*'))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def plugin_ensure_nomedia(self, plugin_id: str, subfolder: str, hide: bool) -> dict[str, Any]:
+        fn = self._fn('ensure_nomedia')
+        if fn is None:
+            return {'ok': False, 'mode': 'unsupported', 'message': '当前宿主不支持 .nomedia 管理'}
+        try:
+            raw = str(fn(plugin_id, safe_subfolder(subfolder), bool(hide)) or '{}')
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+        except Exception as e:  # noqa: BLE001
+            return {'ok': False, 'mode': 'error', 'message': str(e)}
+        return {'ok': False, 'mode': 'error', 'message': '更新 .nomedia 返回异常'}
 
 
 def init(

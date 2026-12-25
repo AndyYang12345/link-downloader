@@ -315,6 +315,8 @@ class VideoJobsTest {
         jobs.write(queued)
         val restored = VideoJobs(base).load().single().pausedTask(2)
         assertEquals(".收藏/示例", restored.subfolder)
+        val privJob = VideoJob(token = token, subfolder = "@app/media/收藏")
+        assertEquals("@app/media/收藏", VideoJob.parse(privJob.json()).pausedTask(5).subfolder)
         val row = queued.json()
         row.remove("subfolder")
         assertEquals("", VideoJob.parse(row).pausedTask(3).subfolder)

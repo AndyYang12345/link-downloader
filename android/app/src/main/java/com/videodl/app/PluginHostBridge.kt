@@ -371,4 +371,90 @@ object PluginHostBridge {
     fun download_dir(): String = Storage.describe(app)
 
     fun proxy(): String = ""
+
+    fun list_tasks(pluginId: String, platform: String): String {
+        val want = platform.trim().lowercase()
+        val arr = JSONArray()
+        val snapshot = runCatching { DownloadRepo.tasks.toList() }.getOrDefault(emptyList())
+        for (t in snapshot) {
+            if (want.isNotEmpty() && t.platform.trim().lowercase() != want) continue
+            arr.put(
+                JSONObject()
+                    .put("id", t.id.toString())
+                    .put("title", t.title)
+                    .put("platform", t.platform)
+                    .put("url", t.url)
+                    .put("quality", t.savedTag.ifBlank { t.tag })
+                    .put("status", t.status)
+                    .put("progress", t.progress.toDouble())
+                    .put("speed", t.speed)
+                    .put("done", t.done)
+                    .put("total", t.total)
+                    .put("stage", t.stage)
+                    .put("error", t.error)
+                    .put("saved_uri", t.savedUri?.toString().orEmpty())
+                    .put("saved_where", t.savedWhere)
+                    .put("subfolder", t.subfolder)
+            )
+        }
+        return arr.toString()
+    }
+
+    fun task_action(pluginId: String, taskId: String, action: String): Boolean {
+        val idLong = taskId.trim().toLongOrNull() ?: return false
+        val target = runCatching { DownloadRepo.tasks.firstOrNull { it.id == idLong } }.getOrNull() ?: return false
+        val act = action.trim().lowercase()
+        val ok = when (act) {
+            "pause", "resume", "retry", "cancel", "remove" -> true
+            else -> false
+        }
+        if (!ok) return false
+        main.post {
+            runCatching {
+                when (act) {
+                    "pause" -> DownloadRepo.pause(target)
+                    "resume" -> DownloadRepo.resume(target, byUser = true)
+                    "retry" -> DownloadRepo.retry(target)
+                    "cancel" -> DownloadRepo.cancel(target)
+                    "remove" -> {
+                        if (target.active) DownloadRepo.cancel(target)
+                        DownloadRepo.remove(target)
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    fun check_files(pluginId: String, urisJson: String): String {
+        val arr = runCatching { JSONArray(urisJson) }.getOrDefault(JSONArray())
+        val out = JSONObject()
+        for (i in 0 until arr.length()) {
+            val u = arr.optString(i, "").trim()
+            if (u.isNotEmpty()) out.put(u, Storage.uriExists(app, u))
+        }
+        return out.toString()
+    }
+
+    fun delete_file(pluginId: String, uri: String): Boolean = Storage.deleteSaved(app, uri)
+
+    fun open_local(pluginId: String, uri: String, mime: String): Boolean {
+        var result = false
+        val latch = CountDownLatch(1)
+        main.post {
+            result = Storage.openExternal(app, uri, mime)
+            latch.countDown()
+        }
+        latch.await(5, TimeUnit.SECONDS)
+        return result
+    }
+
+    fun ensure_nomedia(pluginId: String, subfolder: String, hide: Boolean): String {
+        val (ok, mode, msg) = Storage.ensureSubfolderNomedia(app, subfolder, hide)
+        return JSONObject()
+            .put("ok", ok)
+            .put("mode", mode)
+            .put("message", msg)
+            .toString()
+    }
 }

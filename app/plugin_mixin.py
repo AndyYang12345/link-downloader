@@ -138,6 +138,10 @@ class PluginHostMixin:
         if not isinstance(raw, str):
             return ''
         text = raw.strip().replace('\\', '/')
+        if text == '@app':
+            return ''
+        if text.startswith('@app/'):
+            text = text[5:]
         if not text or text.startswith('/'):
             return ''
         parts = []
@@ -210,3 +214,144 @@ class PluginHostMixin:
         i, opt = fit
         combo.setCurrentIndex(i)
         row.picked = opt.format
+
+    def plugin_list_downloads(self, plugin_id, platform='', limit=200):
+        hist = getattr(self, 'history', None)
+        if hist is None:
+            return []
+        want = (platform or '').strip().lower()
+        rows = hist.recent(limit=max(1, min(int(limit or 200), 1000)), kind='video')
+        out = []
+        for r in rows:
+            if want and str(r.get('platform') or '').strip().lower() != want:
+                continue
+            fp = str(r.get('filepath') or '')
+            out.append({
+                'id': int(r.get('id') or 0),
+                'title': str(r.get('title') or ''),
+                'platform': str(r.get('platform') or ''),
+                'url': str(r.get('url') or ''),
+                'quality': str(r.get('quality') or ''),
+                'filepath': fp,
+                'size': int(r.get('size') or 0),
+                'ts': float(r.get('ts') or 0.0),
+                'exists': bool(fp and os.path.exists(fp)),
+            })
+        return out
+
+    def plugin_list_tasks(self, plugin_id, platform=''):
+        mgr = getattr(self, 'manager', None)
+        if mgr is None:
+            return []
+        want = (platform or '').strip().lower()
+        out = []
+        for t in list(mgr.tasks):
+            v = getattr(t, 'video', None)
+            plat = str(getattr(v, 'platform', '') or '')
+            if want and plat.strip().lower() != want:
+                continue
+            info = getattr(v, 'info', None) if v is not None else None
+            url = (info.get('webpage_url') if isinstance(info, dict) else '') or str(getattr(v, 'url', '') or '')
+            out.append({
+                'id': str(getattr(t, 'id', '')),
+                'title': str(getattr(v, 'title', '') or ''),
+                'platform': plat,
+                'url': str(url or ''),
+                'quality': str(getattr(t, 'tag', '') or ''),
+                'status': str(getattr(t, 'status', '') or ''),
+                'progress': float(getattr(t, 'progress', 0.0) or 0.0),
+                'speed': int(getattr(t, 'speed', 0) or 0),
+                'done': int(getattr(t, 'downloaded', 0) or 0),
+                'total': int(getattr(t, 'total', 0) or 0),
+                'stage': str(getattr(t, 'stage', '') or ''),
+                'error': str(getattr(t, 'error', '') or ''),
+                'saved_uri': str(getattr(t, 'filepath', '') or ''),
+                'saved_where': str(getattr(t, 'out_dir', '') or ''),
+            })
+        return out
+
+    def plugin_task_action(self, plugin_id, task_id, action):
+        mgr = getattr(self, 'manager', None)
+        if mgr is None:
+            return False
+        target = next((t for t in list(mgr.tasks) if str(getattr(t, 'id', '')) == str(task_id)), None)
+        if target is None:
+            return False
+        act = str(action or '').strip().lower()
+        if act == 'pause':
+            mgr.pause(target)
+        elif act in ('resume', 'retry'):
+            mgr.resume(target)
+        elif act == 'cancel':
+            mgr.cancel(target)
+        elif act == 'remove':
+            if not mgr.remove(target):
+                mgr.cancel(target)
+                mgr.remove(target)
+        else:
+            return False
+        if hasattr(self, '_save_tasks'):
+            try:
+                self._save_tasks()
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+
+    def plugin_delete_download(self, plugin_id, record_id, delete_file=False):
+        hist = getattr(self, 'history', None)
+        if hist is None:
+            return False
+        rec = hist.record(int(record_id))
+        if rec is None:
+            return False
+        if delete_file:
+            fp = str(rec.get('filepath') or '')
+            if fp and os.path.isfile(fp):
+                try:
+                    os.remove(fp)
+                except OSError as e:
+                    self._append_log('warning', f'删除本地视频文件失败：{e}')
+                    return False
+        hist.delete(int(record_id))
+        if hasattr(self, '_refresh_sidebar'):
+            try:
+                self._refresh_sidebar()
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+
+    def plugin_open_local(self, plugin_id, path_or_uri, reveal=False):
+        path = str(path_or_uri or '').strip()
+        if not path:
+            return False
+        if path.startswith('file://'):
+            from urllib.parse import unquote, urlparse
+            path = unquote(urlparse(path).path)
+        if not os.path.exists(path):
+            return False
+        try:
+            if reveal:
+                sysopen.reveal(path)
+            else:
+                sysopen.open_path(path)
+            return True
+        except OSError as e:
+            self._append_log('warning', f'打开本地文件失败：{e}')
+            return False
+
+    def plugin_ensure_nomedia(self, plugin_id, subfolder, hide):
+        sub = self._safe_subfolder(subfolder)
+        target = os.path.join(self.settings.download_dir, sub) if sub else self.settings.download_dir
+        marker = os.path.join(target, '.nomedia')
+        try:
+            if hide:
+                os.makedirs(target, exist_ok=True)
+                if not os.path.exists(marker):
+                    with open(marker, 'wb'):
+                        pass
+                return {'ok': True, 'mode': 'filesystem', 'message': f'已在 {target} 写入 .nomedia'}
+            if os.path.isfile(marker):
+                os.remove(marker)
+            return {'ok': True, 'mode': 'filesystem', 'message': f'已移除 {target} 中的 .nomedia'}
+        except OSError as e:
+            return {'ok': False, 'mode': 'filesystem', 'message': f'更新 .nomedia 失败：{e}'}

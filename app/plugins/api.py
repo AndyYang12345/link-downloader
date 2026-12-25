@@ -153,6 +153,43 @@ class TaskService(_HostService):
             self.add_url(u, prefer_height=prefer_height, auto_download=auto_download, subfolder=subfolder)
         return len(clean)
 
+    def list_downloads(self, *, platform: str = '', limit: int = 200) -> list[dict[str, Any]]:
+        """查询宿主历史库中属于指定平台的已下载记录（返回列表，含 filepath/uri 与 exists）。"""
+        res = self._call('plugin_list_downloads', self._owner, str(platform or ''), int(limit or 200),
+                         required=False, default=[])
+        return list(res) if isinstance(res, list) else []
+
+    def list_tasks(self, *, platform: str = '') -> list[dict[str, Any]]:
+        """查询宿主当前下载队列中属于指定平台的任务（进度、速度、状态）。"""
+        res = self._call('plugin_list_tasks', self._owner, str(platform or ''),
+                         required=False, default=[])
+        return list(res) if isinstance(res, list) else []
+
+    def task_action(self, task_id: str, action: str) -> bool:
+        """控制宿主下载队列任务：action 支持 pause / resume / cancel / retry / remove。"""
+        return bool(self._call('plugin_task_action', self._owner, str(task_id or ''), str(action or ''),
+                               required=False, default=False))
+
+    def delete_download(self, record_id: int, *, delete_file: bool = False) -> bool:
+        """删除一条宿主下载记录；delete_file=True 时同时尝试删除本地文件。"""
+        return bool(self._call('plugin_delete_download', self._owner, int(record_id), bool(delete_file),
+                               required=False, default=False))
+
+    def open_local(self, path_or_uri: str, *, reveal: bool = False) -> bool:
+        """用系统外部播放器打开本地视频，或 reveal=True 时在文件管理器中定位。"""
+        if not path_or_uri:
+            return False
+        return bool(self._call('plugin_open_local', self._owner, str(path_or_uri), bool(reveal),
+                               required=False, default=False))
+
+    def ensure_nomedia(self, subfolder: str, hide: bool) -> dict[str, Any]:
+        """在指定相对子目录内写入或移除 .nomedia 隐藏标记（不更改目录名）。"""
+        res = self._call('plugin_ensure_nomedia', self._owner, str(subfolder or ''), bool(hide),
+                         required=False, default=None)
+        if isinstance(res, dict):
+            return res
+        return {'ok': False, 'mode': 'unsupported', 'message': '当前宿主版本不支持 .nomedia 管理'}
+
 
 class WebService(_HostService):
     def capture_site(self, url: str, *, profile: str = 'main', title: str = '',

@@ -47,6 +47,7 @@ class DownloadTask(val id: Long, item: VideoItem, optIndex: Int, val burn: Boole
     val tag = option.tag + (section?.let { " · 片段 ${Clip.clock(it.first)}～${Clip.clock(it.second)}" } ?: "")
     var savedTag = tag                              // 实际下载的格式（自动换格式重试时会变）
     val title = item.title
+    val url = item.url
     val subfolder = Storage.safeSubfolder(item.subfolder)
     // queued / running / merging / converting / burning / saving / finishing / done / failed / cancelled / paused
     // finishing：主文件已存好，允许跳过剩余附件，不能取消已发布的文件或历史登记。

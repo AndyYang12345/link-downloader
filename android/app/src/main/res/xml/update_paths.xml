@@ -2,4 +2,5 @@
 <!-- 应用内更新：只把缓存里 update 文件夹的安装包给手机的安装程序读（见 AppUpdate.kt） -->
 <paths>
     <cache-path name="update" path="update/" />
+    <external-files-path name="plugin_media" path="Movies/" />
 </paths>

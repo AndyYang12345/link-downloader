@@ -15,6 +15,7 @@ import android.provider.OpenableColumns
 import android.system.Os
 import android.system.OsConstants
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import java.io.File
 
 /**
@@ -140,12 +141,14 @@ object Storage {
     private fun sha256(hash: java.security.MessageDigest) =
         "sha256:" + hash.digest().joinToString("") { "%02x".format(it) }
 
-    /** 清洗插件传入的相对子目录：拒绝绝对路径、.. 越界、盘符和非法字符；保留开头的点（如 .private 隐藏目录） */
+    /** 清洗插件传入的相对子目录：拒绝绝对路径、.. 越界、盘符和非法字符；允许 @app 前缀指向 App 私有库，保留开头的点 */
     fun safeSubfolder(raw: String): String {
-        val text = raw.trim().replace('\\', '/')
-        if (text.isEmpty() || text.startsWith("/")) return ""
+        val trimmed = raw.trim().replace('\\', '/')
+        if (trimmed.isEmpty() || trimmed.startsWith("/")) return ""
+        val privateRoot = trimmed == "@app" || trimmed.startsWith("@app/")
+        val body = if (trimmed == "@app") "" else if (trimmed.startsWith("@app/")) trimmed.removePrefix("@app/") else trimmed
         val parts = mutableListOf<String>()
-        for (seg in text.split('/')) {
+        for (seg in body.split('/')) {
             val s = seg.trim()
             if (s.isEmpty() || s == ".") continue
             if (s == ".." || ':' in s) return ""
@@ -154,7 +157,11 @@ object Storage {
             parts.add(clean)
             if (parts.size >= 3) break
         }
-        return parts.joinToString("/")
+        return if (privateRoot) {
+            if (parts.isEmpty()) "@app" else "@app/" + parts.joinToString("/")
+        } else {
+            parts.joinToString("/")
+        }
     }
 
     /** 子目录名：和 safeName 一样清洗，但保留开头的点（如 .private 隐藏目录） */
@@ -165,9 +172,21 @@ object Storage {
         return if (clean.isEmpty() || clean.all { it == '.' }) "" else clean
     }
 
+    /** @app/sub 对应的 App 专属外部视频目录（系统相册天生不扫描，免权限、不改目录名） */
+    private fun appPrivateDir(ctx: Context, sub: String): File {
+        val root = ctx.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: File(ctx.filesDir, "Movies")
+        val inner = sub.removePrefix("@app").trimStart('/')
+        return if (inner.isEmpty()) root else File(root, inner)
+    }
+
     /** 用本次写入时核对过的目录，避免设置中途变化造成提示和实际位置不一致。 */
     fun savedLocation(ctx: Context, tree: Uri?, mime: String, subfolder: String): String {
-        val suffix = if (subfolder.isEmpty()) "" else "/$subfolder"
+        val clean = safeSubfolder(subfolder)
+        if (clean == "@app" || clean.startsWith("@app/")) {
+            val inner = clean.removePrefix("@app").trimStart('/')
+            return if (inner.isEmpty()) "「App 私有库」" else "「App 私有库/$inner」"
+        }
+        val suffix = if (clean.isEmpty()) "" else "/$clean"
         if (tree != null) return "「${treeLabel(tree)}$suffix」"
         if (mime.startsWith("image/")) return "相册「$FOLDER$suffix」"
         return "「${folder(location(ctx), mime.startsWith("video/"))}$suffix」"
@@ -177,6 +196,9 @@ object Storage {
     fun saveMedia(ctx: Context, src: File, displayName: String, mime: String, tree: Uri?,
                   subfolder: String, isCancelled: () -> Boolean): Written {
         val sub = safeSubfolder(subfolder)
+        if (sub == "@app" || sub.startsWith("@app/")) {
+            return saveToAppPrivate(ctx, src, sub, displayName, isCancelled)
+        }
         if (mime.startsWith("image/")) return saveToPictures(ctx, src, sub, displayName, mime, tree, isCancelled)
         tree?.let { return writeToTree(ctx, it, sub, displayName, mime) { out -> copy(src, out, isCancelled) } }
         if (location(ctx) == "movies" && mime.startsWith("video/")) {
@@ -185,6 +207,161 @@ object Storage {
                 displayName, mime) { out -> copy(src, out, isCancelled) })
         }
         return Written(saveToDownloads(ctx, src, displayName, mime, sub, isCancelled = isCancelled))
+    }
+
+    private fun saveToAppPrivate(ctx: Context, src: File, sub: String, displayName: String,
+                                 isCancelled: () -> Boolean): Written {
+        val dir = appPrivateDir(ctx, sub)
+        if (!dir.exists()) check(dir.mkdirs()) { "无法创建 App 私有目录：${dir.name}" }
+        runCatching { File(dir, ".nomedia").createNewFile() }
+        val safe = safeName(displayName, 140)
+        val ext = safe.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
+        val stem = safe.removeSuffix(ext)
+        var target = File(dir, safe)
+        var idx = 1
+        while (target.exists() && idx < 200) {
+            target = File(dir, "$stem ($idx)$ext")
+            idx++
+        }
+        try {
+            val digest = target.outputStream().use { out ->
+                writeAndHash(out) { hOut -> copy(src, hOut, isCancelled) }
+            }
+            return Written(Uri.fromFile(target), digest)
+        } catch (e: Exception) {
+            runCatching { target.delete() }
+            throw e
+        }
+    }
+
+    /** 在插件固定子目录内写入或移除 .nomedia（不更改目录名，避免已下载文件失联）。 */
+    fun ensureSubfolderNomedia(ctx: Context, subfolder: String, hide: Boolean): Triple<Boolean, String, String> {
+        val sub = safeSubfolder(subfolder)
+        if (sub == "@app" || sub.startsWith("@app/")) {
+            val dir = appPrivateDir(ctx, sub)
+            return runCatching {
+                if (hide) {
+                    dir.mkdirs()
+                    File(dir, ".nomedia").createNewFile()
+                }
+                Triple(true, "private", "已启用 App 私有库，系统相册不会收录该目录")
+            }.getOrElse { Triple(false, "private", "准备 App 私有目录失败：${it.message}") }
+        }
+        val t = tree(ctx)
+        if (t != null) {
+            return runCatching {
+                val r = ctx.contentResolver
+                var dirId = DocumentsContract.getTreeDocumentId(t)
+                for (part in sub.split('/').filter { it.isNotEmpty() }) {
+                    val found = findChild(r, t, dirId, part)?.takeIf { it.second == Document.MIME_TYPE_DIR }?.first
+                    dirId = found ?: if (hide) {
+                        DocumentsContract.createDocument(
+                            r, DocumentsContract.buildDocumentUriUsingTree(t, dirId), Document.MIME_TYPE_DIR, part
+                        )?.let { DocumentsContract.getDocumentId(it) } ?: error("无法创建子目录「$part」")
+                    } else {
+                        return@runCatching Triple(true, "saf", "已关闭私密隐藏（目录尚未创建）")
+                    }
+                }
+                val existing = findChild(r, t, dirId, ".nomedia")?.let {
+                    DocumentsContract.buildDocumentUriUsingTree(t, it.first)
+                }
+                if (hide) {
+                    if (existing == null) {
+                        DocumentsContract.createDocument(
+                            r, DocumentsContract.buildDocumentUriUsingTree(t, dirId),
+                            "application/octet-stream", ".nomedia"
+                        ) ?: error("无法写入 .nomedia")
+                    }
+                    Triple(true, "saf", "已在自选目录「${treeLabel(t)}${if (sub.isNotEmpty()) "/$sub" else ""}」写入 .nomedia，相册不再收录")
+                } else {
+                    if (existing != null) DocumentsContract.deleteDocument(r, existing)
+                    Triple(true, "saf", "已移除自选目录中的 .nomedia")
+                }
+            }.getOrElse { Triple(false, "saf", "更新自选目录 .nomedia 失败：${it.message}") }
+        }
+        // 默认 MediaStore 下载目录：尽力写入/删除 .nomedia，并如实提示系统限制
+        val relDir = "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER" + if (sub.isNotEmpty()) "/$sub" else ""
+        return runCatching {
+            val r = ctx.contentResolver
+            val sel = "${MediaStore.MediaColumns.RELATIVE_PATH} IN (?, ?) AND ${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+            val args = arrayOf(relDir, "$relDir/", ".nomedia")
+            var existingUri: Uri? = null
+            r.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.MediaColumns._ID), sel, args, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    existingUri = Uri.withAppendedPath(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0).toString())
+                }
+            }
+            if (hide) {
+                if (existingUri == null) {
+                    val v = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, ".nomedia")
+                        put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                    }
+                    r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)?.let { u ->
+                        runCatching { r.openOutputStream(u)?.close() }
+                    }
+                }
+                Triple(true, "mediastore", "已在「$relDir」写入 .nomedia（若部分机型相册仍扫描到，可开启下方「App 私有库」或在宿主设置使用自选文件夹）")
+            } else {
+                existingUri?.let { r.delete(it, null, null) }
+                Triple(true, "mediastore", "已移除「$relDir」中的 .nomedia")
+            }
+        }.getOrElse {
+            Triple(false, "mediastore", "系统限制无法在默认目录写入 .nomedia，建议开启下方「App 私有库」或在宿主设置选定自选文件夹")
+        }
+    }
+
+    /** 检查已保存的文件（file:// 或 content://）是否仍然可读存在。 */
+    fun uriExists(ctx: Context, raw: String): Boolean {
+        val s = raw.trim()
+        if (s.isEmpty()) return false
+        return runCatching {
+            val u = Uri.parse(s)
+            when (u.scheme?.lowercase()) {
+                null, "" -> File(s).isFile
+                "file" -> u.path?.let { File(it).isFile } == true
+                else -> ctx.contentResolver.openAssetFileDescriptor(u, "r")?.use { true } == true
+            }
+        }.getOrDefault(false)
+    }
+
+    /** 删除已保存的本地视频文件（支持 App 私有目录 file:// 与 MediaStore/SAF content://）。 */
+    fun deleteSaved(ctx: Context, raw: String): Boolean {
+        val s = raw.trim()
+        if (s.isEmpty()) return false
+        return runCatching {
+            val u = Uri.parse(s)
+            when (u.scheme?.lowercase()) {
+                null, "" -> File(s).let { !it.exists() || it.delete() }
+                "file" -> u.path?.let { f -> File(f).let { !it.exists() || it.delete() } } == true
+                else -> {
+                    val deleted = runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, u) }.getOrDefault(false)
+                    if (deleted) true else ctx.contentResolver.delete(u, null, null) > 0 || !uriExists(ctx, s)
+                }
+            }
+        }.getOrDefault(false)
+    }
+
+    /** 用系统外部播放器打开本地视频（file:// 自动经 FileProvider 授权）。 */
+    fun openExternal(ctx: Context, raw: String, mime: String = "video/*"): Boolean {
+        val s = raw.trim()
+        if (s.isEmpty()) return false
+        return runCatching {
+            val u = Uri.parse(s)
+            val shareUri = when (u.scheme?.lowercase()) {
+                null, "" -> FileProvider.getUriForFile(ctx, "${ctx.packageName}.update", File(s))
+                "file" -> FileProvider.getUriForFile(ctx, "${ctx.packageName}.update", File(checkNotNull(u.path)))
+                else -> u
+            }
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(shareUri, mime.ifBlank { "video/*" })
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val chooser = Intent.createChooser(intent, "选择外部播放器").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(chooser)
+            true
+        }.getOrDefault(false)
     }
 
     // 写入前才判断实际目标。未获授权而回落到本机的文件不需要访问云端。
