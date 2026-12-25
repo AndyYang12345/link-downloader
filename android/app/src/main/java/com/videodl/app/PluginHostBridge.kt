@@ -348,8 +348,17 @@ object PluginHostBridge {
             }
         }
         if (urls.isEmpty()) return 0
+        val effectiveSub = if (Storage.pluginDownloadTree(app, pluginId) != null) {
+            val clean = Storage.safeSubfolder(subfolder).removePrefix("@app").trimStart('/')
+            val segs = clean.split('/').map { it.trimStart('.') }.filter { it.isNotEmpty() }
+            // 第一层通常是插件根目录名本身，已选专属目录时只保留后续收藏夹/分组名（不带点，避免系统改名）
+            val group = if (segs.size >= 2) segs.drop(1).joinToString("/") else ""
+            if (group.isEmpty()) "@ptree:$pluginId" else "@ptree:$pluginId/$group"
+        } else {
+            subfolder
+        }
         val cb = onAddUrls
-        return if (cb != null) cb(urls, preferHeight, autoDownload, subfolder) else 0
+        return if (cb != null) cb(urls, preferHeight, autoDownload, effectiveSub) else 0
     }
 
     fun open_external(pluginId: String, url: String) {

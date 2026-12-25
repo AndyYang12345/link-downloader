@@ -29,16 +29,15 @@ import urllib.request
 
 from . import APP_VERSION, fsutil
 
-REPO = 'MoyerZhang-Claude/link-downloader'
+REPO = 'AndyYang12345/link-downloader'
 RELEASES_PAGE = f'https://github.com/{REPO}/releases/latest'
-# 下载镜像：发布正式版时 GitHub 会自动把安装包同步过去（.github/workflows/r2-release.yml），文件名一样。
-# 只有完整的文件地址能打开；刚发布的几分钟里可能还没有新版本
+# 下载镜像：仅上游官方包使用；个人插件版构建直接走 GitHub Release（带官方 sha256 校验）
 MIRROR = 'https://dl.moyerzhang.com/'
 _API = f'https://api.github.com/repos/{REPO}/releases/latest'
 
 _ASSET = {
     'windows': re.compile(r'^LinkDownloader-(\d+(?:\.\d+)*)-windows(?:-setup\.exe|\.zip)$'),
-    'android': re.compile(r'^LinkDownloader-(\d+(?:\.\d+)*)-android\.apk$'),
+    'android': re.compile(r'^LinkDownloader-(?:Plugin-)?(\d+(?:\.\d+)*(?:-plugin\.\d+)?)-(?:android|arm64-v8a)\.apk$'),
 }
 _PLATFORM_TAGS = {'windows': ('电脑版', 'Windows', 'PC', '桌面版'), 'android': ('安卓版', 'Android', '手机版')}
 GROUPS = ('新功能', '改进', '修复')
@@ -131,11 +130,12 @@ def parse_release(data, platform, current=APP_VERSION):
     body = data.get('body') or ''
     zip_name = f'LinkDownloader-{best}-windows.zip'
     zip_digest = digests.get(zip_name, '') if platform == 'windows' else ''
+    is_plugin_asset = asset['name'].startswith('LinkDownloader-Plugin-')
     return {'version': best, 'page': data.get('html_url') or RELEASES_PAGE,
             'download': asset.get('browser_download_url') or '', 'notes': body[:4000],
             'sections': parse_notes(body, platform), 'published': data.get('published_at') or '',
             'size': int(asset.get('size') or 0), 'digest': sha256(digest),
-            'name': asset['name'], 'mirror': MIRROR + asset['name'],
+            'name': asset['name'], 'mirror': '' if is_plugin_asset else (MIRROR + asset['name']),
             'zip_digest': sha256(zip_digest),
             'mirror_zip': MIRROR + zip_name if platform == 'windows' and zip_name in digests else ''}
 
@@ -149,8 +149,8 @@ def _opener(proxy=''):
 
 def check(platform, current=APP_VERSION, timeout=10, proxy=''):
     """联网检查。有新版返回 dict（见 parse_release），没有返回 None；网络错误会抛异常，调用方自己决定要不要提示。"""
-    if os.name != 'nt' or platform not in _ASSET:
-        # Linux / macOS 源码运行版：官方只发 Windows 安装包和安卓 apk，自己去 git pull 更新
+    if platform not in _ASSET or (platform == 'windows' and os.name != 'nt'):
+        # Linux / macOS 源码运行版不走 Windows 安装包更新；Android 版（os.name == 'posix'）正常走应用内更新
         return None
     req = urllib.request.Request(_API, headers={'User-Agent': 'LinkDownloader-update-check',
                                                 'Accept': 'application/vnd.github+json'})

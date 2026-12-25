@@ -235,6 +235,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
     var librarySubTab by remember { mutableStateOf("favorites") } // favorites / watchlist / history
     var scanningLocal by remember { mutableStateOf(false) }
     var scanDirs by remember(source.pluginId) { mutableStateOf(Storage.listPluginScanDirs(ctx, source.pluginId)) }
+    var pluginDlTreeLabel by remember(source.pluginId) { mutableStateOf(Storage.pluginDownloadTreeLabel(ctx, source.pluginId)) }
     var showFavMoreMenu by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf("") }
@@ -658,6 +659,15 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
         val (_, label) = Storage.addPluginScanDir(ctx, source.pluginId, uri)
         scanDirs = Storage.listPluginScanDirs(ctx, source.pluginId)
         vm.toast("已添加扫描目录「$label」，正在扫描…")
+        triggerLocalScan()
+    }
+
+    val pickPluginDlTreeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val label = Storage.setPluginDownloadTree(ctx, source.pluginId, uri)
+        pluginDlTreeLabel = label
+        scanDirs = Storage.listPluginScanDirs(ctx, source.pluginId)
+        vm.toast("已设置插件专属外部目录「$label」，正在扫描已有视频…")
         triggerLocalScan()
     }
 
@@ -1652,6 +1662,34 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
+                        CardBox {
+                            Text("插件专属外部目录（卸载不丢 · 推荐）", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                if (pluginDlTreeLabel.isNotEmpty())
+                                    "当前专属外部目录：$pluginDlTreeLabel（独立于宿主保存设置；卸载应用不会丢失视频；若指向手机中已有的点号隐藏文件夹，新下载将直接存入其中，既不被图库扫描也不会生成 _.xxx）"
+                                else
+                                    "未指定专属外部目录。强烈推荐先在手机文件管理器里建好点号隐藏文件夹，再点下方按钮直接选中它：既能独立保存不被图库扫描、不生成 _.xxx，卸载重装 App 也不会丢失视频，且自动扫描已有视频。",
+                                fontSize = 12.sp,
+                                color = if (pluginDlTreeLabel.isNotEmpty()) P.ok else P.text3,
+                                lineHeight = 18.sp,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PrimaryButton(
+                                    if (pluginDlTreeLabel.isNotEmpty()) "更换外部目录" else "选择专属外部目录",
+                                    icon = LineIcons.Folder,
+                                ) { pickPluginDlTreeLauncher.launch(null) }
+                                if (pluginDlTreeLabel.isNotEmpty()) {
+                                    OutlineButton("取消绑定", color = P.err) {
+                                        Storage.setPluginDownloadTree(ctx, source.pluginId, null)
+                                        pluginDlTreeLabel = ""
+                                        vm.toast("已取消插件专属外部目录绑定")
+                                    }
+                                }
+                            }
+                        }
+
                         CardBox {
                             Text("独立下载存储与私密模式", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
                             Spacer(Modifier.height(4.dp))

@@ -66,8 +66,25 @@ jobs:
           python -m compileall -q app android/app/src/main/python
           PYTHONPATH=tools python -m unittest -v test_consistency.AndroidSyncListTest test_consistency.BridgeTest test_consistency.AndroidLayoutTest.test_turning_the_phone
 
+      - name: 准备正式固定签名密钥（如已配置 Secrets）
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > /tmp/plugin-release.jks
+            echo "ANDROID_KEYSTORE_PATH=/tmp/plugin-release.jks" >> "$GITHUB_ENV"
+            echo "已启用固定正式签名密钥（支持同包名无缝覆盖升级）"
+          else
+            echo "::warning::未配置 ANDROID_KEYSTORE_B64 Secret，本次构建回退至临时 debug 签名（升级需先卸载旧版）"
+          fi
+
       - name: 使用 Gradle 构建 Release APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           export CHAQUOPY_BUILD_PYTHON="$(which python3.13 || which python3)"

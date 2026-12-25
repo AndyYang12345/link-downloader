@@ -68,6 +68,7 @@ object Storage {
     }
 
     private fun pluginScanPrefs(ctx: Context) = ctx.getSharedPreferences("plugin_scan_dirs", Context.MODE_PRIVATE)
+    private fun pluginDlTreePrefs(ctx: Context) = ctx.getSharedPreferences("plugin_download_trees", Context.MODE_PRIVATE)
 
     private fun allPluginScanUriStrings(ctx: Context): Set<String> {
         val out = HashSet<String>()
@@ -81,7 +82,38 @@ object Storage {
                 }
             }
         }
+        pluginDlTreePrefs(ctx).all.values.forEach { v ->
+            val raw = v as? String ?: return@forEach
+            if (raw.isNotEmpty()) out.add(raw)
+        }
         return out
+    }
+
+    /** 插件专属外部下载目录（经 SAF OpenDocumentTree 授权，如已有 .xxx 隐藏文件夹；卸载应用不丢视频、不生成 _.xxx）。 */
+    fun pluginDownloadTree(ctx: Context, pluginId: String): Uri? {
+        if (pluginId.isBlank()) return null
+        val s = pluginDlTreePrefs(ctx).getString(pluginId, "").orEmpty()
+        if (s.isEmpty()) return null
+        val u = Uri.parse(s)
+        return u.takeIf { ctx.contentResolver.persistedUriPermissions.any { p -> p.uri == u && p.isWritePermission } }
+    }
+
+    fun pluginDownloadTreeLabel(ctx: Context, pluginId: String): String =
+        pluginDownloadTree(ctx, pluginId)?.let(::treeLabel).orEmpty()
+
+    fun setPluginDownloadTree(ctx: Context, pluginId: String, uri: Uri?): String {
+        if (pluginId.isBlank()) return ""
+        if (uri == null) {
+            pluginDlTreePrefs(ctx).edit().remove(pluginId).apply()
+            return ""
+        }
+        val r = ctx.contentResolver
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        r.takePersistableUriPermission(uri, flags)
+        pluginDlTreePrefs(ctx).edit().putString(pluginId, uri.toString()).apply()
+        // 同步加入该插件的扫描目录，确保目录内已有视频可立即被扫描导入
+        addPluginScanDir(ctx, pluginId, uri)
+        return treeLabel(uri)
     }
 
     /** 列出插件已添加的自定义扫描目录（仅返回仍保有系统读取授权的目录）。 */
@@ -204,10 +236,18 @@ object Storage {
     private fun sha256(hash: java.security.MessageDigest) =
         "sha256:" + hash.digest().joinToString("") { "%02x".format(it) }
 
-    /** 清洗插件传入的相对子目录：拒绝绝对路径、.. 越界、盘符和非法字符；允许 @app 前缀指向 App 私有库，保留开头的点 */
+    /** 清洗插件传入的相对子目录：拒绝绝对路径、.. 越界、盘符和非法字符；允许 @app 与 @ptree:<pluginId> 前缀，保留开头的点 */
     fun safeSubfolder(raw: String): String {
         val trimmed = raw.trim().replace('\\', '/')
         if (trimmed.isEmpty() || trimmed.startsWith("/")) return ""
+        if (trimmed.startsWith("@ptree:")) {
+            val rest = trimmed.removePrefix("@ptree:")
+            val pid = rest.substringBefore('/').trim()
+            if (pid.isEmpty() || !pid.matches(Regex("[A-Za-z0-9._-]+"))) return ""
+            val innerRaw = rest.substringAfter('/', "")
+            val inner = if (innerRaw.isEmpty()) "" else safeSubfolder(innerRaw)
+            return if (inner.isEmpty()) "@ptree:$pid" else "@ptree:$pid/$inner"
+        }
         val privateRoot = trimmed == "@app" || trimmed.startsWith("@app/")
         val body = if (trimmed == "@app") "" else if (trimmed.startsWith("@app/")) trimmed.removePrefix("@app/") else trimmed
         val parts = mutableListOf<String>()
@@ -245,6 +285,16 @@ object Storage {
     /** 用本次写入时核对过的目录，避免设置中途变化造成提示和实际位置不一致。 */
     fun savedLocation(ctx: Context, tree: Uri?, mime: String, subfolder: String): String {
         val clean = safeSubfolder(subfolder)
+        if (clean.startsWith("@ptree:")) {
+            val rest = clean.removePrefix("@ptree:")
+            val pid = rest.substringBefore('/')
+            val inner = rest.substringAfter('/', "")
+            val pt = pluginDownloadTree(ctx, pid)
+            if (pt != null) {
+                val suffix = if (inner.isEmpty()) "" else "/$inner"
+                return "「${treeLabel(pt)}$suffix」"
+            }
+        }
         if (clean == "@app" || clean.startsWith("@app/")) {
             val inner = clean.removePrefix("@app").trimStart('/')
             return if (inner.isEmpty()) "「插件独立私有库」" else "「插件独立私有库/$inner」"
@@ -259,12 +309,25 @@ object Storage {
         return "「${folder(location(ctx), mime.startsWith("video/"))}$suffix」"
     }
 
-    /** 下载好的视频、音频（主文件）：插件 @app/ 独立私有库不走宿主保存位置；
-     *  在无 SAF 自选树时，点号隐藏目录（如 .xxx）会被鸿蒙/Android 11+ MediaStore 强制改名为 _.xxx，
-     *  因此自动转存至插件独立私有库，杜绝生成 _.xxx 伪隐藏目录。 */
+    /** 下载好的视频、音频（主文件）：
+     *  - 若插件配置了专属 SAF 外部目录（@ptree:<pluginId>），直接写入该文件夹（卸载不丢、不生成 _.xxx）；
+     *  - 插件 @app/ 独立私有库不走宿主保存位置；
+     *  - 在无 SAF 自选树时，点号隐藏目录（如 .xxx）会被鸿蒙/Android 11+ MediaStore 强制改名为 _.xxx，
+     *    因此自动转存至插件独立私有库，杜绝生成 _.xxx 伪隐藏目录。 */
     fun saveMedia(ctx: Context, src: File, displayName: String, mime: String, tree: Uri?,
                   subfolder: String, isCancelled: () -> Boolean): Written {
         val sub = safeSubfolder(subfolder)
+        if (sub.startsWith("@ptree:")) {
+            val rest = sub.removePrefix("@ptree:")
+            val pid = rest.substringBefore('/')
+            val inner = rest.substringAfter('/', "")
+            val pt = pluginDownloadTree(ctx, pid)
+            if (pt != null) {
+                return writeToTree(ctx, pt, inner, displayName, mime) { out -> copy(src, out, isCancelled) }
+            }
+            val fallback = if (inner.isEmpty()) "@app/$pid" else "@app/$pid/$inner"
+            return saveToAppPrivate(ctx, src, fallback, displayName, isCancelled)
+        }
         if (sub == "@app" || sub.startsWith("@app/")) {
             return saveToAppPrivate(ctx, src, sub, displayName, isCancelled)
         }
