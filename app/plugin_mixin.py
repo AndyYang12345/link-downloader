@@ -355,3 +355,143 @@ class PluginHostMixin:
             return {'ok': True, 'mode': 'filesystem', 'message': f'已移除 {target} 中的 .nomedia'}
         except OSError as e:
             return {'ok': False, 'mode': 'filesystem', 'message': f'更新 .nomedia 失败：{e}'}
+
+    def plugin_purge_missing_downloads(self, plugin_id, platform=''):
+        hist = getattr(self, 'history', None)
+        if hist is None:
+            return 0
+        want = (platform or '').strip().lower()
+        rows = hist.recent(limit=1000, kind='video')
+        removed = 0
+        for r in rows:
+            if want and str(r.get('platform') or '').strip().lower() != want:
+                continue
+            fp = str(r.get('filepath') or '')
+            if not fp or not os.path.exists(fp):
+                hist.delete(int(r['id']))
+                removed += 1
+        if removed and hasattr(self, '_refresh_sidebar'):
+            try:
+                self._refresh_sidebar()
+            except Exception:  # noqa: BLE001
+                pass
+        return removed
+
+    def _resolve_local_root(self, root_subfolder):
+        sub = self._safe_subfolder(root_subfolder)
+        return os.path.join(self.settings.download_dir, sub) if sub else self.settings.download_dir
+
+    def plugin_local_groups(self, plugin_id, root_subfolder=''):
+        root = self._resolve_local_root(root_subfolder)
+        if not os.path.isdir(root):
+            return []
+        video_exts = {'.mp4', '.mkv', '.webm', '.mov', '.ts', '.m4v', '.avi', '.flv'}
+        groups = []
+        try:
+            for entry in sorted(os.scandir(root), key=lambda e: e.name.lower()):
+                if not entry.is_dir() or entry.name.startswith('.'):
+                    continue
+                cnt, sz = 0, 0
+                try:
+                    for child in os.scandir(entry.path):
+                        if child.is_file() and os.path.splitext(child.name)[1].lower() in video_exts:
+                            cnt += 1
+                            sz += child.stat().st_size
+                except OSError:
+                    pass
+                groups.append({'name': entry.name, 'count': cnt, 'size': sz, 'path': entry.path})
+        except OSError:
+            return []
+        return groups
+
+    def plugin_manage_local_group(self, plugin_id, root_subfolder, action, name, new_name='', delete_files=False):
+        import shutil
+        root = self._resolve_local_root(root_subfolder)
+        clean_name = self._safe_subfolder(name).replace(os.sep, '_')
+        if not clean_name:
+            return {'ok': False, 'message': '分组名称无效'}
+        target = os.path.join(root, clean_name)
+        act = str(action or '').strip().lower()
+        hist = getattr(self, 'history', None)
+        try:
+            if act == 'create':
+                os.makedirs(target, exist_ok=True)
+                return {'ok': True, 'name': clean_name, 'message': f'已创建分组「{clean_name}」'}
+            if act == 'rename':
+                clean_new = self._safe_subfolder(new_name).replace(os.sep, '_')
+                if not clean_new:
+                    return {'ok': False, 'message': '新分组名称无效'}
+                dst = os.path.join(root, clean_new)
+                if not os.path.isdir(target):
+                    return {'ok': False, 'message': f'分组「{clean_name}」不存在'}
+                if os.path.exists(dst):
+                    return {'ok': False, 'message': f'分组「{clean_new}」已存在'}
+                os.rename(target, dst)
+                if hist is not None:
+                    old_prefix = target + os.sep
+                    for r in hist.recent(limit=1000, kind='video'):
+                        fp = str(r.get('filepath') or '')
+                        if fp.startswith(old_prefix):
+                            hist.update_record(int(r['id']), filepath=dst + os.sep + fp[len(old_prefix):])
+                return {'ok': True, 'name': clean_new, 'message': f'已重命名为「{clean_new}」'}
+            if act == 'delete':
+                if not os.path.isdir(target):
+                    return {'ok': True, 'message': '分组已不存在'}
+                old_prefix = target + os.sep
+                if delete_files:
+                    shutil.rmtree(target)
+                    if hist is not None:
+                        for r in hist.recent(limit=1000, kind='video'):
+                            if str(r.get('filepath') or '').startswith(old_prefix):
+                                hist.delete(int(r['id']))
+                else:
+                    os.makedirs(root, exist_ok=True)
+                    for child in list(os.scandir(target)):
+                        if child.is_file() and child.name != '.nomedia':
+                            dst_file = os.path.join(root, child.name)
+                            if os.path.exists(dst_file):
+                                stem, ext = os.path.splitext(child.name)
+                                dst_file = os.path.join(root, f'{stem} (1){ext}')
+                            shutil.move(child.path, dst_file)
+                            if hist is not None:
+                                for r in hist.recent(limit=1000, kind='video'):
+                                    if str(r.get('filepath') or '') == child.path:
+                                        hist.update_record(int(r['id']), filepath=dst_file)
+                    shutil.rmtree(target, ignore_errors=True)
+                return {'ok': True, 'message': f'已删除分组「{clean_name}」'}
+        except OSError as e:
+            return {'ok': False, 'message': f'操作分组失败：{e}'}
+        return {'ok': False, 'message': f'不支持的分组操作：{act}'}
+
+    def plugin_move_download(self, plugin_id, record_id, target_subfolder):
+        import shutil
+        hist = getattr(self, 'history', None)
+        if hist is None:
+            return {'ok': False, 'message': '历史记录不可用'}
+        rec = hist.record(int(record_id))
+        if rec is None:
+            return {'ok': False, 'message': '找不到该下载记录'}
+        src = str(rec.get('filepath') or '')
+        if not src or not os.path.isfile(src):
+            return {'ok': False, 'message': '本地文件已丢失，无法移动'}
+        dst_dir = self._resolve_local_root(target_subfolder)
+        try:
+            os.makedirs(dst_dir, exist_ok=True)
+            base = os.path.basename(src)
+            dst = os.path.join(dst_dir, base)
+            if os.path.abspath(src) == os.path.abspath(dst):
+                return {'ok': True, 'new_uri': dst, 'message': '文件已在目标分组中'}
+            if os.path.exists(dst):
+                stem, ext = os.path.splitext(base)
+                idx = 1
+                while os.path.exists(dst) and idx < 200:
+                    dst = os.path.join(dst_dir, f'{stem} ({idx}){ext}')
+                    idx += 1
+            shutil.move(src, dst)
+            hist.update_record(int(record_id), filepath=dst)
+            return {'ok': True, 'new_uri': dst, 'message': '已移动到目标分组'}
+        except OSError as e:
+            return {'ok': False, 'message': f'移动文件失败：{e}'}
+
+    def plugin_export_local(self, plugin_id, path_or_uri, display_name=''):
+        return {'ok': True, 'uri': str(path_or_uri or ''), 'message': '桌面版文件已位于本地下载目录'}

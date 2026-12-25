@@ -99,6 +99,8 @@ private data class MediaCardItem(
     val localSize: Long = 0L,
     val recordId: Long = 0L,
     val downloaded: Boolean = false,
+    val exists: Boolean = true,
+    val group: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -110,6 +112,8 @@ private data class MediaCardItem(
         .put("local_uri", localUri)
         .put("quality", localQuality)
 }
+
+private data class LocalGroupItem(val name: String, val count: Int, val size: Long)
 
 private data class PluginDownloadTaskItem(
     val id: String,
@@ -138,6 +142,7 @@ private data class MediaFavFolder(
 
 private fun parseCard(o: JSONObject): MediaCardItem {
     val localUri = o.optString("local_uri")
+    val recId = o.optLong("record_id", 0L)
     return MediaCardItem(
         id = o.optString("id"),
         title = o.optString("title").ifBlank { o.optString("id") },
@@ -149,9 +154,22 @@ private fun parseCard(o: JSONObject): MediaCardItem {
         localUri = localUri,
         localQuality = o.optString("local_quality").ifBlank { o.optString("quality") },
         localSize = o.optLong("local_size", o.optLong("size", 0L)),
-        recordId = o.optLong("record_id", 0L),
+        recordId = recId,
         downloaded = o.optBoolean("downloaded", localUri.isNotEmpty()),
+        exists = o.optBoolean("exists", if (recId > 0L) localUri.isNotEmpty() else true),
+        group = o.optString("group"),
     )
+}
+
+private fun parseLocalGroups(arr: JSONArray?): List<LocalGroupItem> {
+    if (arr == null) return emptyList()
+    return buildList {
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val n = o.optString("name").trim()
+            if (n.isNotEmpty()) add(LocalGroupItem(n, o.optInt("count", 0), o.optLong("size", 0L)))
+        }
+    }
 }
 
 private fun parseTaskArray(arr: JSONArray?): List<PluginDownloadTaskItem> {
@@ -249,8 +267,18 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
     var favLocalOnly by remember { mutableStateOf(false) }
     var downloadTasks by remember { mutableStateOf(listOf<PluginDownloadTaskItem>()) }
     var downloadedItems by remember { mutableStateOf(listOf<MediaCardItem>()) }
+    var localGroups by remember { mutableStateOf(listOf<LocalGroupItem>()) }
+    var activeDlGroup by remember { mutableStateOf("") }      // ""=全部, "__root__"=未分组, 其余=分组名
+    var missingDownloadsCount by remember { mutableIntStateOf(0) }
     var deleteDownloadTarget by remember { mutableStateOf<List<MediaCardItem>?>(null) }
     var deleteWithFile by remember { mutableStateOf(false) }
+    var showCreateGroup by remember { mutableStateOf(false) }
+    var newGroupName by remember { mutableStateOf("") }
+    var renameGroupTarget by remember { mutableStateOf<String?>(null) }
+    var renameGroupInput by remember { mutableStateOf("") }
+    var deleteGroupTarget by remember { mutableStateOf<String?>(null) }
+    var deleteGroupWithFiles by remember { mutableStateOf(false) }
+    var moveDownloadTargets by remember { mutableStateOf<List<MediaCardItem>?>(null) }
     var favDirTarget by remember { mutableStateOf<MediaFavFolder?>(null) }
     var favDirInput by remember { mutableStateOf("") }
     var favPrivateMode by remember { mutableStateOf("follow") }
@@ -314,6 +342,11 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 r.optJSONObject("data")?.let { d ->
                     downloadTasks = parseTaskArray(d.optJSONArray("tasks"))
                     downloadedItems = parseCardArray(d.optJSONArray("downloads"))
+                    localGroups = parseLocalGroups(d.optJSONArray("groups"))
+                    missingDownloadsCount = d.optInt("missing_count", downloadedItems.count { !it.exists })
+                    if (activeDlGroup.isNotEmpty() && activeDlGroup != "__root__" && localGroups.none { it.name == activeDlGroup }) {
+                        activeDlGroup = ""
+                    }
                 }
             }
         }
@@ -1033,7 +1066,12 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                 }
 
                 "downloads" -> {
-                    val playableLocal = downloadedItems.filter { it.localUri.isNotEmpty() }
+                    val filteredDownloads = when (activeDlGroup) {
+                        "" -> downloadedItems
+                        "__root__" -> downloadedItems.filter { it.group.isEmpty() }
+                        else -> downloadedItems.filter { it.group == activeDlGroup }
+                    }
+                    val playableLocal = filteredDownloads.filter { it.exists && it.localUri.isNotEmpty() }
                     LazyColumn(
                         Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = contentBottomPad),
@@ -1046,12 +1084,83 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 PrimaryButton("▶ 顺序播本地", enabled = playableLocal.isNotEmpty()) {
-                                    playList("downloads", "sequential", localOnly = true)
+                                    playLocalCards(playableLocal[0], playableLocal, "sequential")
                                 }
                                 OutlineButton("随机播本地") {
-                                    playList("downloads", "shuffle", localOnly = true)
+                                    if (playableLocal.isEmpty()) vm.toast("当前分组没有可播放的本地视频")
+                                    else {
+                                        val shuffled = playableLocal.shuffled()
+                                        playLocalCards(shuffled[0], shuffled, "shuffle")
+                                    }
                                 }
                                 OutlineButton("刷新") { loadDownloads() }
+                                OutlineButton(
+                                    if (missingDownloadsCount > 0) "清理失效($missingDownloadsCount)" else "清理失效",
+                                    color = if (missingDownloadsCount > 0) P.err else P.text2,
+                                ) {
+                                    callApi("download_action", JSONObject().put("action", "purge_missing").put("payload", JSONObject())) { r ->
+                                        if (r.optBoolean("ok")) {
+                                            val n = r.optJSONObject("data")?.optInt("purged", 0) ?: 0
+                                            vm.toast(if (n > 0) "已清理 $n 条失效下载记录" else "所有本地文件均有效，无需清理")
+                                            loadDownloads()
+                                            loadLibrary()
+                                        } else {
+                                            vm.toast(r.optString("error", "清理失败"))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        item(key = "dl-groups") {
+                            Row(
+                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                FilterChipTag("全部(${downloadedItems.size})", activeDlGroup == "") { activeDlGroup = "" }
+                                val rootCnt = downloadedItems.count { it.group.isEmpty() }
+                                FilterChipTag("未分组($rootCnt)", activeDlGroup == "__root__") { activeDlGroup = "__root__" }
+                                localGroups.forEach { g ->
+                                    FilterChipTag("${g.name}(${g.count})", activeDlGroup == g.name) { activeDlGroup = g.name }
+                                }
+                                Text(
+                                    "+ 新建分组",
+                                    fontSize = 12.sp,
+                                    color = P.accent,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .border(1.dp, P.accent, CircleShape)
+                                        .clickable { newGroupName = ""; showCreateGroup = true }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                )
+                                if (activeDlGroup.isNotEmpty() && activeDlGroup != "__root__") {
+                                    Text(
+                                        "重命名",
+                                        fontSize = 12.sp,
+                                        color = P.text2,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .border(1.dp, P.border, CircleShape)
+                                            .clickable {
+                                                renameGroupTarget = activeDlGroup
+                                                renameGroupInput = activeDlGroup
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    )
+                                    Text(
+                                        "删除分组",
+                                        fontSize = 12.sp,
+                                        color = P.err,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .border(1.dp, P.err.copy(alpha = 0.6f), CircleShape)
+                                            .clickable {
+                                                deleteGroupWithFiles = false
+                                                deleteGroupTarget = activeDlGroup
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    )
+                                }
                             }
                         }
                         if (downloadTasks.isNotEmpty()) {
@@ -1135,16 +1244,26 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                             }
                         }
                         item(key = "dl-local-head") {
-                            Text("本地已下载（${downloadedItems.size}）", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                            val titleSuffix = when (activeDlGroup) {
+                                "" -> "全部"
+                                "__root__" -> "未分组"
+                                else -> "分组「$activeDlGroup」"
+                            }
+                            Text("本地已下载 · $titleSuffix（${filteredDownloads.size}）", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = P.text)
                         }
-                        if (downloadedItems.isEmpty()) {
+                        if (filteredDownloads.isEmpty()) {
                             item(key = "dl-local-empty") {
                                 Box(Modifier.fillMaxWidth().padding(vertical = 28.dp), contentAlignment = Alignment.Center) {
-                                    Text("暂无已下载视频；批量下载后将直接显示在这里，支持离线本地播放与收藏夹归类。", fontSize = 13.sp, color = P.text3)
+                                    Text(
+                                        if (activeDlGroup.isEmpty()) "暂无已下载视频；批量下载后将直接显示在这里，支持离线本地播放、分组移动与删除文件。"
+                                        else "当前分组下还没有视频；长按已下载视频即可通过底部「移至分组」整理进来。",
+                                        fontSize = 13.sp,
+                                        color = P.text3,
+                                    )
                                 }
                             }
                         } else {
-                            items(downloadedItems.chunked(2), key = { row -> "dl-${row.joinToString("-") { "${it.id}_${it.recordId}" }}" }) { pair ->
+                            items(filteredDownloads.chunked(2), key = { row -> "dl-${row.joinToString("-") { "${it.id}_${it.recordId}" }}" }) { pair ->
                                 CardPairRow(
                                     pair = pair,
                                     pluginId = source.pluginId,
@@ -1153,7 +1272,11 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                     selectedIds = selectedMap.keys,
                                     onCardClick = { c ->
                                         if (multiSelect) toggleSelect(selectedMap, c)
-                                        else playLocalCards(c, playableLocal, "sequential")
+                                        else if (!c.exists || c.localUri.isEmpty()) {
+                                            vm.toast("该视频本地文件已丢失或被移动，可点顶部「清理失效」清除无效记录")
+                                        } else {
+                                            playLocalCards(c, playableLocal, "sequential")
+                                        }
                                     },
                                     onCardLongClick = { multiSelect = true; selectedMap[it.id] = it },
                                 )
@@ -1341,17 +1464,17 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         CardBox {
-                            Text("独立下载目录与私密模式", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                            Text("独立下载存储与私密模式", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
                             Spacer(Modifier.height(4.dp))
                             val defaultSub = source.pluginId.trim().trimStart('.').ifEmpty { "plugin" }
                             val cleanSub = downloadSubfolder.trim().trimStart('.').ifEmpty { defaultSub }
-                            val locDesc = if (useAppPrivate) {
-                                "App 私有库/$cleanSub（系统相册不会扫描，卸载应用会一并清除）"
-                            } else {
-                                "${Storage.describe(ctx)}/$cleanSub" + if (privateSave) "（已启用 .nomedia 隐藏）" else ""
+                            val locDesc = when {
+                                useAppPrivate -> "插件独立私有库（Android/data/.../Movies/$cleanSub）"
+                                privateSave -> "隐藏目录（${Storage.describe(ctx)}/.$cleanSub）"
+                                else -> "外部目录（${Storage.describe(ctx)}/$cleanSub）"
                             }
                             Text(
-                                "当前保存位置：$locDesc。目录名固定不变，切换私密模式不会迁移或丢失已下载文件。",
+                                "当前保存位置：$locDesc。推荐使用「插件独立私有库」：不走宿主下载目录设置、鸿蒙/安卓图库永不收录、不生成 _.nomedia，且支持完整的创建分组/移动/物理删除。",
                                 fontSize = 12.sp,
                                 color = P.text3,
                                 lineHeight = 18.sp,
@@ -1360,10 +1483,34 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                             OutlinedTextField(
                                 value = downloadSubfolder,
                                 onValueChange = { downloadSubfolder = it },
-                                label = { Text("固定子目录名称（默认 $defaultSub）") },
+                                label = { Text("子目录名称（默认 $defaultSub）") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("插件独立私有库（推荐）", fontSize = 14.sp, color = P.text)
+                                    Text("独立存于 App 私有目录，图库永不扫描，支持建分组/移动/删文件（卸载应用会清除，可随时导出）", fontSize = 12.sp, color = P.text3)
+                                }
+                                Switch(checked = useAppPrivate, onCheckedChange = { useAppPrivate = it })
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("外部目录私密隐藏（点号目录）", fontSize = 14.sp, color = P.text)
+                                    Text("未开独立私有库时，存到 .$cleanSub 隐藏目录以避开鸿蒙/安卓相册收录（不写 _.nomedia）", fontSize = 12.sp, color = P.text3)
+                                }
+                                Switch(checked = privateSave, onCheckedChange = { privateSave = it })
+                            }
                             Spacer(Modifier.height(8.dp))
                             Row(
                                 Modifier.fillMaxWidth(),
@@ -1375,30 +1522,6 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                                     Text("从收藏夹批量下载时自动存到 <子目录>/<收藏夹名>/", fontSize = 12.sp, color = P.text3)
                                 }
                                 Switch(checked = perFavSubfolder, onCheckedChange = { perFavSubfolder = it })
-                            }
-                            Spacer(Modifier.height(8.dp))
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("私密模式（写入 .nomedia）", fontSize = 14.sp, color = P.text)
-                                    Text("在固定子目录内写入 .nomedia 避免系统相册收录，不更改目录名", fontSize = 12.sp, color = P.text3)
-                                }
-                                Switch(checked = privateSave, onCheckedChange = { privateSave = it })
-                            }
-                            Spacer(Modifier.height(8.dp))
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("App 私有库兜底", fontSize = 14.sp, color = P.text)
-                                    Text("存到 Android/data 应用专属目录，图库永不扫描（无需自选文件夹，卸载会清除）", fontSize = 12.sp, color = P.text3)
-                                }
-                                Switch(checked = useAppPrivate, onCheckedChange = { useAppPrivate = it })
                             }
                             if (nomediaNotice.isNotBlank()) {
                                 Spacer(Modifier.height(6.dp))
@@ -1468,7 +1591,11 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
             val activeItems = when (tab) {
                 "home" -> homeSections.flatMap { it.items }
                 "search" -> searchItems
-                "downloads" -> downloadedItems
+                "downloads" -> when (activeDlGroup) {
+                    "" -> downloadedItems
+                    "__root__" -> downloadedItems.filter { it.group.isEmpty() }
+                    else -> downloadedItems.filter { it.group == activeDlGroup }
+                }
                 "watchlist" -> watchlist
                 "favorites" -> {
                     val fItems = favorites.firstOrNull { it.id == activeFavId }?.items.orEmpty()
@@ -1537,12 +1664,30 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                             }
                         }
                         OutlineButton("收藏夹") { if (picked.isNotEmpty()) favPickerItems = picked }
-                        if (tab == "downloads" && picked.size == 1 && picked[0].localUri.isNotEmpty()) {
+                        if (tab == "downloads" && picked.isNotEmpty()) {
+                            OutlineButton("移至分组") { moveDownloadTargets = picked }
+                        }
+                        if (tab == "downloads" && picked.size == 1 && picked[0].exists && picked[0].localUri.isNotEmpty()) {
                             OutlineButton("外部播放") { Storage.openExternal(ctx, picked[0].localUri, "video/*") }
+                            if (picked[0].localUri.startsWith("file://")) {
+                                OutlineButton("导出到下载") {
+                                    val one = picked[0]
+                                    callApi(
+                                        "download_action",
+                                        JSONObject().put("action", "export_local").put(
+                                            "payload",
+                                            JSONObject().put("uri", one.localUri).put("name", one.title),
+                                        ),
+                                    ) { r ->
+                                        val msg = r.optJSONObject("data")?.optString("message").orEmpty()
+                                        vm.toast(if (r.optBoolean("ok")) msg.ifBlank { "已导出到下载目录" } else r.optString("error", "导出失败"))
+                                    }
+                                }
+                            }
                         }
                         if (tab == "downloads" && picked.isNotEmpty()) {
-                            OutlineButton("删除记录", color = P.err) {
-                                deleteWithFile = false
+                            OutlineButton("删除", color = P.err) {
+                                deleteWithFile = true
                                 deleteDownloadTarget = picked
                             }
                         }
@@ -1668,7 +1813,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
     favDirTarget?.let { target ->
         PluginAlertDialog(
             title = "收藏夹目录设置",
-            body = "目录名留空时使用全局设置；开启「私密」会在该目录内写入 .nomedia 隐藏标记（不再更改目录名）。",
+            body = "目录名留空时使用全局设置；未开启独立私有库时，「私密」会存为点号隐藏目录（如 .精选），以适配鸿蒙/安卓相册隐藏。",
             confirm = "保存",
             dismiss = "取消",
             extra = {
@@ -1686,7 +1831,7 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         FilterChipTag("跟随全局", favPrivateMode == "follow") { favPrivateMode = "follow" }
-                        FilterChipTag("私密（.nomedia）", favPrivateMode == "private") { favPrivateMode = "private" }
+                        FilterChipTag("私密隐藏", favPrivateMode == "private") { favPrivateMode = "private" }
                         FilterChipTag("普通", favPrivateMode == "normal") { favPrivateMode = "normal" }
                     }
                 }
@@ -1825,6 +1970,157 @@ fun PluginMediaScreen(vm: MainViewModel, source: PluginMediaSource, onBack: () -
             onDismiss = { deleteDownloadTarget = null },
         )
     }
+
+    // 新建本地分组弹窗
+    if (showCreateGroup) {
+        PluginAlertDialog(
+            title = "新建本地下载分组",
+            body = "输入分组文件夹名称（将在插件独立私有库中创建对应子目录）：",
+            confirm = "创建",
+            dismiss = "取消",
+            extra = {
+                OutlinedTextField(
+                    value = newGroupName,
+                    onValueChange = { newGroupName = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                )
+            },
+            onConfirm = {
+                val n = newGroupName.trim()
+                showCreateGroup = false
+                if (n.isNotEmpty()) {
+                    callApi(
+                        "download_action",
+                        JSONObject().put("action", "group_create").put("payload", JSONObject().put("name", n)),
+                    ) { r ->
+                        val msg = r.optJSONObject("data")?.optString("message").orEmpty()
+                        vm.toast(if (r.optBoolean("ok")) msg.ifBlank { "已创建分组「$n」" } else r.optString("error", "创建失败"))
+                        loadDownloads()
+                    }
+                }
+            },
+            onDismiss = { showCreateGroup = false },
+        )
+    }
+
+    // 重命名本地分组弹窗
+    renameGroupTarget?.let { oldName ->
+        PluginAlertDialog(
+            title = "重命名分组「$oldName」",
+            body = "重命名后分组内所有视频记录会自动更新路径：",
+            confirm = "保存",
+            dismiss = "取消",
+            extra = {
+                OutlinedTextField(
+                    value = renameGroupInput,
+                    onValueChange = { renameGroupInput = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                )
+            },
+            onConfirm = {
+                val nn = renameGroupInput.trim()
+                renameGroupTarget = null
+                if (nn.isNotEmpty() && nn != oldName) {
+                    callApi(
+                        "download_action",
+                        JSONObject().put("action", "group_rename").put(
+                            "payload",
+                            JSONObject().put("name", oldName).put("new_name", nn),
+                        ),
+                    ) { r ->
+                        val msg = r.optJSONObject("data")?.optString("message").orEmpty()
+                        vm.toast(if (r.optBoolean("ok")) msg.ifBlank { "已重命名为「$nn」" } else r.optString("error", "重命名失败"))
+                        if (r.optBoolean("ok")) activeDlGroup = nn
+                        loadDownloads()
+                    }
+                }
+            },
+            onDismiss = { renameGroupTarget = null },
+        )
+    }
+
+    // 删除本地分组弹窗
+    deleteGroupTarget?.let { gName ->
+        PluginAlertDialog(
+            title = "删除分组「$gName」",
+            body = "默认会将该分组中的视频安全移回根目录；勾选下方选项可连同视频文件一起删除。",
+            confirm = "删除",
+            dismiss = "取消",
+            danger = true,
+            extra = {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { deleteGroupWithFiles = !deleteGroupWithFiles }
+                        .padding(top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = deleteGroupWithFiles, onCheckedChange = { deleteGroupWithFiles = it })
+                    Text("同时删除该分组内的全部本地视频文件", fontSize = 13.sp, color = P.err)
+                }
+            },
+            onConfirm = {
+                val withFiles = deleteGroupWithFiles
+                deleteGroupTarget = null
+                callApi(
+                    "download_action",
+                    JSONObject().put("action", "group_delete").put(
+                        "payload",
+                        JSONObject().put("name", gName).put("delete_files", withFiles),
+                    ),
+                ) { r ->
+                    val msg = r.optJSONObject("data")?.optString("message").orEmpty()
+                    vm.toast(if (r.optBoolean("ok")) msg.ifBlank { "已删除分组" } else r.optString("error", "删除失败"))
+                    activeDlGroup = ""
+                    loadDownloads()
+                }
+            },
+            onDismiss = { deleteGroupTarget = null },
+        )
+    }
+
+    // 移动已下载视频到分组弹窗
+    moveDownloadTargets?.let { targets ->
+        var chosenGroup by remember(targets) { mutableStateOf("") }
+        PluginAlertDialog(
+            title = "移至本地分组（${targets.size} 项）",
+            body = "选择目标分组（支持直接将公开目录视频迁入私有库分组）：",
+            confirm = "移动",
+            dismiss = "取消",
+            extra = {
+                Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChipTag("未分组（根目录）", chosenGroup == "") { chosenGroup = "" }
+                        localGroups.forEach { g ->
+                            FilterChipTag(g.name, chosenGroup == g.name) { chosenGroup = g.name }
+                        }
+                    }
+                }
+            },
+            onConfirm = {
+                val ids = JSONArray()
+                targets.forEach { if (it.recordId > 0L) ids.put(it.recordId) }
+                val dest = chosenGroup
+                moveDownloadTargets = null
+                callApi(
+                    "download_action",
+                    JSONObject().put("action", "move_downloads").put(
+                        "payload",
+                        JSONObject().put("record_ids", ids).put("group", dest),
+                    ),
+                ) { r ->
+                    val msg = r.optJSONObject("data")?.optString("message").orEmpty()
+                    vm.toast(if (r.optBoolean("ok")) msg.ifBlank { "已移动所选视频" } else r.optString("error", "移动失败"))
+                    multiSelect = false
+                    selectedMap.clear()
+                    loadDownloads()
+                }
+            },
+            onDismiss = { moveDownloadTargets = null },
+        )
+    }
 }
 
 private fun toggleSelect(map: MutableMap<String, MediaCardItem>, item: MediaCardItem) {
@@ -1950,7 +2246,20 @@ private fun MediaCardView(
         Column {
             Box(Modifier.fillMaxWidth().aspectRatio(16f / 10f).background(P.subtle)) {
                 PluginThumb(pluginId, sourceKey, card.cover, Modifier.fillMaxSize())
-                if (card.downloaded || card.localUri.isNotEmpty()) {
+                if (card.recordId > 0L && !card.exists) {
+                    Text(
+                        "文件丢失",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFFEE2E2),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color(0xD9991B1B))
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                } else if (card.downloaded || card.localUri.isNotEmpty()) {
                     Text(
                         if (card.localQuality.isNotBlank()) "本地·${card.localQuality}" else "本地",
                         fontSize = 10.sp,

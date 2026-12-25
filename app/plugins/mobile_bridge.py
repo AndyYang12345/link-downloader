@@ -371,6 +371,131 @@ class MobilePluginHost:
             return {'ok': False, 'mode': 'error', 'message': str(e)}
         return {'ok': False, 'mode': 'error', 'message': '更新 .nomedia 返回异常'}
 
+    def plugin_purge_missing_downloads(self, plugin_id: str, platform: str = '') -> int:
+        rows = self.plugin_list_downloads(plugin_id, platform=platform, limit=1000)
+        missing_ids = [int(r['id']) for r in rows if not r.get('exists') and r.get('id')]
+        if not missing_ids:
+            return 0
+        hist = self._history()
+        if hist is None:
+            return 0
+        removed = 0
+        try:
+            for rid in missing_ids:
+                hist.delete(rid)
+                removed += 1
+        finally:
+            try:
+                hist.conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return removed
+
+    def plugin_local_groups(self, plugin_id: str, root_subfolder: str = '') -> list[dict[str, Any]]:
+        fn = self._fn('local_groups')
+        if fn is None:
+            return []
+        try:
+            raw = str(fn(plugin_id, safe_subfolder(root_subfolder)) or '[]')
+            data = json.loads(raw)
+            return data if isinstance(data, list) else []
+        except Exception:  # noqa: BLE001
+            return []
+
+    def plugin_manage_local_group(
+        self,
+        plugin_id: str,
+        root_subfolder: str,
+        action: str,
+        name: str,
+        new_name: str = '',
+        delete_files: bool = False,
+    ) -> dict[str, Any]:
+        fn = self._fn('manage_local_group')
+        if fn is None:
+            return {'ok': False, 'message': '当前宿主不支持本地分组管理'}
+        try:
+            raw = str(
+                fn(
+                    plugin_id,
+                    safe_subfolder(root_subfolder),
+                    str(action or ''),
+                    str(name or ''),
+                    str(new_name or ''),
+                    bool(delete_files),
+                )
+                or '{}'
+            )
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get('ok'):
+                # 同步修正 history.db 里被重命名/移回根目录或删除的文件路径
+                moved = data.get('moved_map') if isinstance(data.get('moved_map'), dict) else {}
+                deleted = set(data.get('deleted_uris') or ()) if isinstance(data.get('deleted_uris'), list) else set()
+                old_prefix = str(data.get('old_prefix') or '')
+                new_prefix = str(data.get('new_prefix') or '')
+                if moved or deleted or (old_prefix and new_prefix):
+                    hist = self._history()
+                    if hist is not None:
+                        try:
+                            for r in hist.recent(limit=1000, kind='video'):
+                                fp = str(r.get('filepath') or '')
+                                rid = int(r['id'])
+                                if fp in deleted:
+                                    hist.delete(rid)
+                                elif fp in moved:
+                                    hist.update_record(rid, filepath=str(moved[fp]))
+                                elif old_prefix and new_prefix and fp.startswith(old_prefix):
+                                    hist.update_record(rid, filepath=new_prefix + fp[len(old_prefix):])
+                        finally:
+                            try:
+                                hist.conn.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                return data
+            if isinstance(data, dict):
+                return data
+        except Exception as e:  # noqa: BLE001
+            return {'ok': False, 'message': str(e)}
+        return {'ok': False, 'message': '分组操作失败'}
+
+    def plugin_move_download(self, plugin_id: str, record_id: int, target_subfolder: str) -> dict[str, Any]:
+        fn = self._fn('move_local_file')
+        if fn is None:
+            return {'ok': False, 'message': '当前宿主不支持移动本地文件'}
+        hist = self._history()
+        if hist is None:
+            return {'ok': False, 'message': '历史记录不可用'}
+        try:
+            rec = hist.record(int(record_id))
+            if rec is None:
+                return {'ok': False, 'message': '找不到该下载记录'}
+            fp = str(rec.get('filepath') or '')
+            if not fp:
+                return {'ok': False, 'message': '该记录缺少本地文件路径'}
+            raw = str(fn(plugin_id, fp, safe_subfolder(target_subfolder)) or '{}')
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get('ok') and data.get('new_uri'):
+                hist.update_record(int(record_id), filepath=str(data['new_uri']))
+            return data if isinstance(data, dict) else {'ok': False, 'message': '移动失败'}
+        except Exception as e:  # noqa: BLE001
+            return {'ok': False, 'message': str(e)}
+        finally:
+            try:
+                hist.conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def plugin_export_local(self, plugin_id: str, path_or_uri: str, display_name: str = '') -> dict[str, Any]:
+        fn = self._fn('export_local_file')
+        if fn is None:
+            return {'ok': False, 'message': '当前宿主不支持导出本地文件'}
+        try:
+            raw = str(fn(plugin_id, str(path_or_uri or ''), str(display_name or '')) or '{}')
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {'ok': False, 'message': '导出失败'}
+        except Exception as e:  # noqa: BLE001
+            return {'ok': False, 'message': str(e)}
+
 
 def init(
     data_dir: str | os.PathLike,

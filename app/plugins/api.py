@@ -183,12 +183,46 @@ class TaskService(_HostService):
                                required=False, default=False))
 
     def ensure_nomedia(self, subfolder: str, hide: bool) -> dict[str, Any]:
-        """在指定相对子目录内写入或移除 .nomedia 隐藏标记（不更改目录名）。"""
+        """在指定相对子目录内写入或移除 .nomedia 隐藏标记（系统若强制改名为 _.nomedia 会自动清理并回报）。"""
         res = self._call('plugin_ensure_nomedia', self._owner, str(subfolder or ''), bool(hide),
                          required=False, default=None)
         if isinstance(res, dict):
             return res
         return {'ok': False, 'mode': 'unsupported', 'message': '当前宿主版本不支持 .nomedia 管理'}
+
+    def purge_missing_downloads(self, *, platform: str = '') -> int:
+        """清除宿主历史库中所有本地文件已丢失/移走的失效下载记录，返回清除条数。"""
+        res = self._call('plugin_purge_missing_downloads', self._owner, str(platform or ''),
+                         required=False, default=0)
+        return int(res or 0)
+
+    def local_groups(self, root_subfolder: str) -> list[dict[str, Any]]:
+        """列出插件下载根目录下的本地分组子文件夹（name, count, size, path）。"""
+        res = self._call('plugin_local_groups', self._owner, str(root_subfolder or ''),
+                         required=False, default=[])
+        return list(res) if isinstance(res, list) else []
+
+    def manage_local_group(self, root_subfolder: str, action: str, name: str,
+                           *, new_name: str = '', delete_files: bool = False) -> dict[str, Any]:
+        """管理插件下载根目录下的分组文件夹：action 支持 create / rename / delete。"""
+        res = self._call(
+            'plugin_manage_local_group', self._owner, str(root_subfolder or ''),
+            str(action or ''), str(name or ''), str(new_name or ''), bool(delete_files),
+            required=False, default=None,
+        )
+        return res if isinstance(res, dict) else {'ok': False, 'message': '当前宿主不支持本地分组管理'}
+
+    def move_download(self, record_id: int, target_subfolder: str) -> dict[str, Any]:
+        """将已下载的本地视频移动到目标子目录并同步更新宿主历史路径。"""
+        res = self._call('plugin_move_download', self._owner, int(record_id), str(target_subfolder or ''),
+                         required=False, default=None)
+        return res if isinstance(res, dict) else {'ok': False, 'message': '当前宿主不支持移动本地文件'}
+
+    def export_local(self, path_or_uri: str, display_name: str = '') -> dict[str, Any]:
+        """将私有库中的本地文件导出一份到公开下载目录。"""
+        res = self._call('plugin_export_local', self._owner, str(path_or_uri or ''), str(display_name or ''),
+                         required=False, default=None)
+        return res if isinstance(res, dict) else {'ok': False, 'message': '当前宿主不支持导出文件'}
 
 
 class WebService(_HostService):

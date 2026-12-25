@@ -56,7 +56,7 @@ android {
 
     buildTypes {
         release {
-            versionNameSuffix = "-plugin.1"
+            versionNameSuffix = "-plugin.2"
             isMinifyEnabled = false      // Python 端按名字回调 Kotlin 方法，混淆会改名导致下载失败
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }

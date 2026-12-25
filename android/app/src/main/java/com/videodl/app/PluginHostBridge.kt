@@ -457,4 +457,22 @@ object PluginHostBridge {
             .put("message", msg)
             .toString()
     }
+
+    fun local_groups(pluginId: String, rootSubfolder: String): String =
+        Storage.listLocalGroups(app, rootSubfolder).toString()
+
+    fun manage_local_group(
+        pluginId: String,
+        rootSubfolder: String,
+        action: String,
+        name: String,
+        newName: String,
+        deleteFiles: Boolean,
+    ): String = Storage.manageLocalGroup(app, rootSubfolder, action, name, newName, deleteFiles).toString()
+
+    fun move_local_file(pluginId: String, uri: String, targetSubfolder: String): String =
+        Storage.moveLocalFile(app, uri, targetSubfolder).toString()
+
+    fun export_local_file(pluginId: String, uri: String, displayName: String): String =
+        Storage.exportLocalFile(app, uri, displayName).toString()
 }

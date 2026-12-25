@@ -192,7 +192,7 @@ object Storage {
         return "「${folder(location(ctx), mime.startsWith("video/"))}$suffix」"
     }
 
-    /** 下载好的视频、音频（主文件）：按保存位置存；GIF 是图片，存到相册（「图片/链接解析下载器」） */
+    /** 下载好的视频、音频（主文件）：插件 @app/ 独立私有库不走宿主保存位置；点号隐藏目录也不写入系统影片库 */
     fun saveMedia(ctx: Context, src: File, displayName: String, mime: String, tree: Uri?,
                   subfolder: String, isCancelled: () -> Boolean): Written {
         val sub = safeSubfolder(subfolder)
@@ -201,7 +201,8 @@ object Storage {
         }
         if (mime.startsWith("image/")) return saveToPictures(ctx, src, sub, displayName, mime, tree, isCancelled)
         tree?.let { return writeToTree(ctx, it, sub, displayName, mime) { out -> copy(src, out, isCancelled) } }
-        if (location(ctx) == "movies" && mime.startsWith("video/")) {
+        val hiddenDot = sub.startsWith(".")
+        if (!hiddenDot && location(ctx) == "movies" && mime.startsWith("video/")) {
             val dir = "${Environment.DIRECTORY_MOVIES}/$FOLDER" + if (sub.isNotEmpty()) "/$sub" else ""
             return Written(save(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, dir,
                 displayName, mime) { out -> copy(src, out, isCancelled) })
@@ -234,18 +235,40 @@ object Storage {
         }
     }
 
-    /** 在插件固定子目录内写入或移除 .nomedia（不更改目录名，避免已下载文件失联）。 */
+    /** 清理鸿蒙 / Android 11+ MediaStore 之前强行改名残留的 _.nomedia 垃圾文件 */
+    private fun cleanupBrokenNomedia(ctx: Context, relDir: String) {
+        runCatching {
+            val r = ctx.contentResolver
+            val sel = "${MediaStore.MediaColumns.RELATIVE_PATH} IN (?, ?) AND ${MediaStore.MediaColumns.DISPLAY_NAME} IN (?, ?)"
+            val args = arrayOf(relDir, "$relDir/", "_.nomedia", ".nomedia")
+            r.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.MediaColumns._ID), sel, args, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val u = Uri.withAppendedPath(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0).toString())
+                    runCatching { r.delete(u, null, null) }
+                }
+            }
+        }
+    }
+
+    /** 私密标记管理：App 私有库使用真 POSIX .nomedia；公开目录绝不留下被系统改名的 _.nomedia。 */
     fun ensureSubfolderNomedia(ctx: Context, subfolder: String, hide: Boolean): Triple<Boolean, String, String> {
         val sub = safeSubfolder(subfolder)
         if (sub == "@app" || sub.startsWith("@app/")) {
             val dir = appPrivateDir(ctx, sub)
             return runCatching {
-                if (hide) {
-                    dir.mkdirs()
-                    File(dir, ".nomedia").createNewFile()
-                }
-                Triple(true, "private", "已启用 App 私有库，系统相册不会收录该目录")
+                dir.mkdirs()
+                File(dir, ".nomedia").createNewFile()
+                Triple(true, "private", "已启用插件独立私有库（系统图库永不收录，支持完整分组与文件管理）")
             }.getOrElse { Triple(false, "private", "准备 App 私有目录失败：${it.message}") }
+        }
+        // 清理公开目录下之前残留的 _.nomedia
+        val cleanNoDot = sub.trimStart('.')
+        if (cleanNoDot.isNotEmpty()) {
+            cleanupBrokenNomedia(ctx, "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER/$cleanNoDot")
+        }
+        if (sub.startsWith(".")) {
+            cleanupBrokenNomedia(ctx, "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER/$sub")
+            return Triple(true, "dotdir", "已启用点号隐藏目录「$sub」（鸿蒙/安卓相册不收录，不生成 _.nomedia）")
         }
         val t = tree(ctx)
         if (t != null) {
@@ -259,56 +282,229 @@ object Storage {
                             r, DocumentsContract.buildDocumentUriUsingTree(t, dirId), Document.MIME_TYPE_DIR, part
                         )?.let { DocumentsContract.getDocumentId(it) } ?: error("无法创建子目录「$part」")
                     } else {
-                        return@runCatching Triple(true, "saf", "已关闭私密隐藏（目录尚未创建）")
+                        return@runCatching Triple(true, "saf", "已关闭私密隐藏")
                     }
                 }
                 val existing = findChild(r, t, dirId, ".nomedia")?.let {
                     DocumentsContract.buildDocumentUriUsingTree(t, it.first)
                 }
+                val junk = findChild(r, t, dirId, "_.nomedia")?.let {
+                    DocumentsContract.buildDocumentUriUsingTree(t, it.first)
+                }
+                if (junk != null) runCatching { DocumentsContract.deleteDocument(r, junk) }
                 if (hide) {
                     if (existing == null) {
-                        DocumentsContract.createDocument(
+                        val created = DocumentsContract.createDocument(
                             r, DocumentsContract.buildDocumentUriUsingTree(t, dirId),
                             "application/octet-stream", ".nomedia"
-                        ) ?: error("无法写入 .nomedia")
+                        ) ?: return@runCatching Triple(false, "saf_blocked", "系统禁止写入 .nomedia，请使用点号隐藏目录或插件独立私有库")
+                        val realName = nameOf(ctx, created)
+                        if (realName != ".nomedia") {
+                            runCatching { DocumentsContract.deleteDocument(r, created) }
+                            return@runCatching Triple(false, "saf_blocked", "系统将 .nomedia 强制改名为「$realName」（已自动清理），请使用点号隐藏目录或插件独立私有库")
+                        }
                     }
-                    Triple(true, "saf", "已在自选目录「${treeLabel(t)}${if (sub.isNotEmpty()) "/$sub" else ""}」写入 .nomedia，相册不再收录")
+                    Triple(true, "saf", "已在自选目录写入 .nomedia")
                 } else {
                     if (existing != null) DocumentsContract.deleteDocument(r, existing)
                     Triple(true, "saf", "已移除自选目录中的 .nomedia")
                 }
-            }.getOrElse { Triple(false, "saf", "更新自选目录 .nomedia 失败：${it.message}") }
+            }.getOrElse { Triple(false, "saf", "更新自选目录失败：${it.message}") }
         }
-        // 默认 MediaStore 下载目录：尽力写入/删除 .nomedia，并如实提示系统限制
-        val relDir = "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER" + if (sub.isNotEmpty()) "/$sub" else ""
-        return runCatching {
-            val r = ctx.contentResolver
-            val sel = "${MediaStore.MediaColumns.RELATIVE_PATH} IN (?, ?) AND ${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
-            val args = arrayOf(relDir, "$relDir/", ".nomedia")
-            var existingUri: Uri? = null
-            r.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.MediaColumns._ID), sel, args, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    existingUri = Uri.withAppendedPath(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0).toString())
+        return if (hide) {
+            Triple(false, "mediastore_blocked", "当前系统不支持在公开下载目录写入 .nomedia，已自动改用点号隐藏目录或请开启插件独立私有库")
+        } else {
+            Triple(true, "normal", "已关闭私密隐藏")
+        }
+    }
+
+    /** 列出插件独立私有库（@app/<root>）下的分组子文件夹。 */
+    fun listLocalGroups(ctx: Context, rootSubfolder: String): org.json.JSONArray {
+        val arr = org.json.JSONArray()
+        val sub = safeSubfolder(rootSubfolder)
+        if (sub != "@app" && !sub.startsWith("@app/")) return arr
+        val root = appPrivateDir(ctx, sub)
+        if (!root.isDirectory) return arr
+        val videoExts = setOf("mp4", "mkv", "webm", "mov", "ts", "m4v", "avi", "flv")
+        val children = root.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }
+            ?.sortedBy { it.name.lowercase() } ?: return arr
+        for (dir in children) {
+            var cnt = 0
+            var sz = 0L
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && f.extension.lowercase() in videoExts) {
+                    cnt++
+                    sz += f.length()
                 }
             }
-            if (hide) {
-                if (existingUri == null) {
-                    val v = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, ".nomedia")
-                        put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
-                    }
-                    r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)?.let { u ->
-                        runCatching { r.openOutputStream(u)?.close() }
-                    }
+            arr.put(
+                org.json.JSONObject()
+                    .put("name", dir.name)
+                    .put("count", cnt)
+                    .put("size", sz)
+                    .put("path", Uri.fromFile(dir).toString())
+            )
+        }
+        return arr
+    }
+
+    /** 在插件独立私有库（@app/<root>）内创建 / 重命名 / 删除分组子文件夹，并返回供 history.db 同步的路径变更表。 */
+    fun manageLocalGroup(ctx: Context, rootSubfolder: String, action: String, name: String,
+                         newName: String = "", deleteFiles: Boolean = false): org.json.JSONObject {
+        val sub = safeSubfolder(rootSubfolder)
+        if (sub != "@app" && !sub.startsWith("@app/")) {
+            return org.json.JSONObject().put("ok", false).put("message", "分组文件夹管理仅支持「插件独立私有库」模式，请先在管理页开启")
+        }
+        val cleanName = safeDirName(name.trimStart('.'), 80)
+        if (cleanName.isEmpty()) {
+            return org.json.JSONObject().put("ok", false).put("message", "分组名称无效")
+        }
+        val root = appPrivateDir(ctx, sub)
+        val target = File(root, cleanName)
+        return runCatching {
+            when (action.trim().lowercase()) {
+                "create" -> {
+                    if (!target.exists()) check(target.mkdirs()) { "无法创建分组目录" }
+                    runCatching { File(target, ".nomedia").createNewFile() }
+                    org.json.JSONObject().put("ok", true).put("name", cleanName).put("message", "已创建分组「$cleanName」")
                 }
-                Triple(true, "mediastore", "已在「$relDir」写入 .nomedia（若部分机型相册仍扫描到，可开启下方「App 私有库」或在宿主设置使用自选文件夹）")
-            } else {
-                existingUri?.let { r.delete(it, null, null) }
-                Triple(true, "mediastore", "已移除「$relDir」中的 .nomedia")
+                "rename" -> {
+                    val cleanNew = safeDirName(newName.trimStart('.'), 80)
+                    if (cleanNew.isEmpty()) return org.json.JSONObject().put("ok", false).put("message", "新分组名称无效")
+                    if (!target.isDirectory) return org.json.JSONObject().put("ok", false).put("message", "分组「$cleanName」不存在")
+                    val dst = File(root, cleanNew)
+                    if (dst.exists()) return org.json.JSONObject().put("ok", false).put("message", "分组「$cleanNew」已存在")
+                    val oldPrefix = Uri.fromFile(target).toString().trimEnd('/') + "/"
+                    check(target.renameTo(dst)) { "重命名目录失败" }
+                    val newPrefix = Uri.fromFile(dst).toString().trimEnd('/') + "/"
+                    org.json.JSONObject()
+                        .put("ok", true)
+                        .put("name", cleanNew)
+                        .put("old_prefix", oldPrefix)
+                        .put("new_prefix", newPrefix)
+                        .put("message", "已重命名为「$cleanNew」")
+                }
+                "delete" -> {
+                    if (!target.isDirectory) {
+                        return org.json.JSONObject().put("ok", true).put("message", "分组已不存在")
+                    }
+                    val movedMap = org.json.JSONObject()
+                    val deletedArr = org.json.JSONArray()
+                    if (deleteFiles) {
+                        target.listFiles()?.forEach { f ->
+                            if (f.isFile && f.name != ".nomedia") deletedArr.put(Uri.fromFile(f).toString())
+                        }
+                        target.deleteRecursively()
+                    } else {
+                        root.mkdirs()
+                        target.listFiles()?.forEach { f ->
+                            if (f.isFile && f.name != ".nomedia") {
+                                var dst = File(root, f.name)
+                                var idx = 1
+                                val ext = f.extension.let { if (it.isEmpty()) "" else ".$it" }
+                                val stem = f.name.removeSuffix(ext)
+                                while (dst.exists() && idx < 200) {
+                                    dst = File(root, "$stem ($idx)$ext")
+                                    idx++
+                                }
+                                val oldUri = Uri.fromFile(f).toString()
+                                if (f.renameTo(dst)) {
+                                    movedMap.put(oldUri, Uri.fromFile(dst).toString())
+                                }
+                            }
+                        }
+                        target.deleteRecursively()
+                    }
+                    org.json.JSONObject()
+                        .put("ok", true)
+                        .put("moved_map", movedMap)
+                        .put("deleted_uris", deletedArr)
+                        .put("message", if (deleteFiles) "已删除分组「$cleanName」及其中文件" else "已删除分组「$cleanName」，视频已移回根目录")
+                }
+                else -> org.json.JSONObject().put("ok", false).put("message", "不支持的操作：$action")
             }
         }.getOrElse {
-            Triple(false, "mediastore", "系统限制无法在默认目录写入 .nomedia，建议开启下方「App 私有库」或在宿主设置选定自选文件夹")
+            org.json.JSONObject().put("ok", false).put("message", "分组操作失败：${it.message}")
+        }
+    }
+
+    /** 将本地视频移动到插件独立私有库（@app/...）的目标分组（支持从 file:// 直接移动或从 content:// 迁入私有库）。 */
+    fun moveLocalFile(ctx: Context, rawUri: String, targetSubfolder: String): org.json.JSONObject {
+        val sub = safeSubfolder(targetSubfolder)
+        if (sub != "@app" && !sub.startsWith("@app/")) {
+            return org.json.JSONObject().put("ok", false).put("message", "移动分组仅支持「插件独立私有库」模式")
+        }
+        val s = rawUri.trim()
+        if (s.isEmpty() || !uriExists(ctx, s)) {
+            return org.json.JSONObject().put("ok", false).put("message", "原本地文件已丢失，无法移动")
+        }
+        val dstDir = appPrivateDir(ctx, sub)
+        return runCatching {
+            if (!dstDir.exists()) check(dstDir.mkdirs()) { "无法创建目标分组目录" }
+            runCatching { File(dstDir, ".nomedia").createNewFile() }
+            val u = Uri.parse(s)
+            if (u.scheme == "file" || u.scheme.isNullOrEmpty()) {
+                val srcFile = File(if (u.scheme == "file") checkNotNull(u.path) else s)
+                if (srcFile.parentFile?.canonicalPath == dstDir.canonicalPath) {
+                    return org.json.JSONObject().put("ok", true).put("new_uri", Uri.fromFile(srcFile).toString()).put("message", "文件已在目标分组中")
+                }
+                var dstFile = File(dstDir, srcFile.name)
+                val ext = srcFile.extension.let { if (it.isEmpty()) "" else ".$it" }
+                val stem = srcFile.name.removeSuffix(ext)
+                var idx = 1
+                while (dstFile.exists() && idx < 200) {
+                    dstFile = File(dstDir, "$stem ($idx)$ext")
+                    idx++
+                }
+                if (!srcFile.renameTo(dstFile)) {
+                    srcFile.inputStream().use { inp -> dstFile.outputStream().use { out -> inp.copyTo(out) } }
+                    srcFile.delete()
+                }
+                org.json.JSONObject().put("ok", true).put("new_uri", Uri.fromFile(dstFile).toString()).put("message", "已移动到目标分组")
+            } else {
+                // 从 MediaStore / SAF content:// 迁入 App 私有库分组，并清理原文件
+                val display = safeName(nameOf(ctx, u) ?: "video.mp4", 140)
+                var dstFile = File(dstDir, display)
+                val ext = dstFile.extension.let { if (it.isEmpty()) "" else ".$it" }
+                val stem = dstFile.name.removeSuffix(ext)
+                var idx = 1
+                while (dstFile.exists() && idx < 200) {
+                    dstFile = File(dstDir, "$stem ($idx)$ext")
+                    idx++
+                }
+                ctx.contentResolver.openInputStream(u)!!.use { inp ->
+                    dstFile.outputStream().use { out -> inp.copyTo(out) }
+                }
+                runCatching { deleteSaved(ctx, s) }
+                org.json.JSONObject().put("ok", true).put("new_uri", Uri.fromFile(dstFile).toString()).put("message", "已迁入插件私有库分组")
+            }
+        }.getOrElse {
+            org.json.JSONObject().put("ok", false).put("message", "移动文件失败：${it.message}")
+        }
+    }
+
+    /** 将插件私有库中的视频导出一份到系统公开「下载/链接解析下载器」目录，便于分享。 */
+    fun exportLocalFile(ctx: Context, rawUri: String, displayName: String = ""): org.json.JSONObject {
+        val s = rawUri.trim()
+        if (s.isEmpty() || !uriExists(ctx, s)) {
+            return org.json.JSONObject().put("ok", false).put("message", "本地文件不存在，无法导出")
+        }
+        return runCatching {
+            val u = Uri.parse(s)
+            val srcFile = when (u.scheme?.lowercase()) {
+                null, "" -> File(s)
+                "file" -> File(checkNotNull(u.path))
+                else -> return org.json.JSONObject().put("ok", true).put("uri", s).put("message", "该文件已位于系统存储中")
+            }
+            val name = safeName(displayName.ifBlank { srcFile.name }, 140)
+            val mime = mimeOf(srcFile.extension.ifBlank { "mp4" })
+            val exported = saveToDownloads(ctx, srcFile, name, mime, "")
+            org.json.JSONObject()
+                .put("ok", true)
+                .put("uri", exported.toString())
+                .put("message", "已导出到「下载/$FOLDER/$name」")
+        }.getOrElse {
+            org.json.JSONObject().put("ok", false).put("message", "导出失败：${it.message}")
         }
     }
 
